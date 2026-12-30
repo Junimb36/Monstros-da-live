@@ -1,0 +1,10 @@
+{
+  "name": "B36 Defense (Live)",
+  "description": "Arena de defesa estratégica contínua com evolução progressiva de campeões, desbloqueio de passivas e habilidades por nível, equipamentos e ondas de monstros.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
