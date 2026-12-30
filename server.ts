@@ -174,122 +174,378 @@ app.post('/api/live/disconnect', async (_req, res) => {
   res.json({ ...bridgeStatus, latestSeq: liveEventSeq });
 });
 
-app.post('/api/boss-voice', async (req, res) => {
-  const now = Date.now();
-  if (now - lastBossVoiceAt < 1400) {
-    res.status(429).json({ error: 'O Chefão está respirando! Aguarde 1 segundo.' });
-    return;
-  }
+type BossVoiceSource = 'chat' | 'event' | 'idle';
 
-  const rawUser = typeof req.body?.username === 'string' ? req.body.username : 'Espectador';
-  const rawMessage = typeof req.body?.message === 'string' ? req.body.message : '';
-  const rawContext = typeof req.body?.context === 'string' ? req.body.context : '';
-  const rawBossName = typeof req.body?.bossName === 'string' ? req.body.bossName : 'SENHOR B36';
-  const rawBossPersona = typeof req.body?.bossPersona === 'string' ? req.body.bossPersona : 'vilão sarcástico, engraçado e desafiador';
-  const username = rawUser.replace(/\s+/g, ' ').trim().slice(0, 24) || 'Espectador';
-  const message = rawMessage.replace(/\s+/g, ' ').trim().slice(0, 120);
+interface PreparedBossVoice {
+  username: string;
+  message: string;
+  context: string;
+  bossName: string;
+  bossPersona: string;
+  source: BossVoiceSource;
+  isFireDragon: boolean;
+  isGorilla: boolean;
+  voiceName: 'Charon' | 'Fenrir';
+  voiceStyle: string;
+  prompt: string;
+  systemInstruction: string;
+}
+
+const withBossTimeout = <T,>(promise: Promise<T>, ms: number, code: string): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(code)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+};
+
+const wrapPcmAsWav = (pcm: Buffer, sampleRate = 24000): Buffer => {
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+};
+
+function prepareBossVoiceRequest(body: unknown): { ok: true; data: PreparedBossVoice } | { ok: false; status: number; error: string } {
+  const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+  const rawUser = typeof b.username === 'string' ? b.username : 'Espectador';
+  const rawMessage = typeof b.message === 'string' ? b.message : '';
+  const rawContext = typeof b.context === 'string' ? b.context : '';
+  const rawBossName = typeof b.bossName === 'string' ? b.bossName : 'DRAGÃO RUBRO';
+  const rawBossPersona =
+    typeof b.bossPersona === 'string'
+      ? b.bossPersona
+      : 'dragão de fogo zoeiro, feroz e debochado; gelo só o refresca';
+  const source: BossVoiceSource =
+    b.source === 'event' ? 'event' : b.source === 'idle' ? 'idle' : 'chat';
+
+  const username =
+    rawUser
+      .replace(/^@+/, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 24) || 'Espectador';
+  const message = rawMessage.replace(/\s+/g, ' ').trim().slice(0, 140);
   const context = rawContext.replace(/\s+/g, ' ').trim().slice(0, 160);
-  const bossName = rawBossName.replace(/\s+/g, ' ').trim().slice(0, 32) || 'SENHOR B36';
-  const bossPersona = rawBossPersona.replace(/\s+/g, ' ').trim().slice(0, 80) || 'vilão sarcástico e desafiador';
+  const bossName = rawBossName.replace(/\s+/g, ' ').trim().slice(0, 32) || 'DRAGÃO RUBRO';
+  const bossPersona =
+    rawBossPersona.replace(/\s+/g, ' ').trim().slice(0, 100) ||
+    'dragão de fogo zoeiro e debochado';
 
   if (!message) {
-    res.status(400).json({ error: 'Mensagem vazia para o Chefão IA.' });
-    return;
+    return { ok: false, status: 400, error: 'Mensagem vazia para o Chefão IA.' };
   }
-
   if (!process.env.GEMINI_API_KEY) {
-    res.status(500).json({
-      error: 'Chave Gemini não configurada em Settings > Secrets.',
-    });
+    return { ok: false, status: 500, error: 'Chave Gemini não configurada em Settings > Secrets.' };
+  }
+
+  const isFireDragon = /drag[aã]o|rubro/i.test(bossName);
+  const isGorilla = /kong|gorila/i.test(bossName);
+  const mentionsIce = /gelo|frio|congel|neve|gelad|ice/i.test(`${message} ${context}`);
+  const loreRule = isFireDragon
+    ? mentionsIce
+      ? ' Você é um DRAGÃO DE FOGO: ria dizendo que gelo só refresca e não funciona em fogo.'
+      : ' Você é um DRAGÃO DE FOGO zoeiro e poderoso: fale de fogo, brasas e desafio (só fale de gelo se alguém citar gelo).'
+    : isGorilla
+      ? ' Você é um GORILA GIGANTE rei da selva: se gabe dos seus músculos, soco gigante e que ninguém derruba você.'
+      : '';
+
+  const prompt =
+    source === 'idle'
+      ? `${context ? `Contexto: ${context}\n` : ''}O chat ficou quieto na live. ${message} Provoque a galera da live para comentar, curtir ou mandar presente!`
+      : source === 'event'
+        ? `${context ? `Contexto: ${context}\n` : ''}Aconteceu na batalha agora (${username}): "${message}". Reaja rápido zoando isso!`
+        : context
+          ? `Contexto: ${context}\nComentário de @${username}: "${message}"`
+          : `Comentário de @${username} no chat da live: "${message}"`;
+
+  const addressRule =
+    source === 'idle'
+      ? 'Fale direto com a galera da live (sem @) em APENAS 1 frase bem curta.'
+      : `Cite @${username} (apenas um @) e responda em APENAS 1 frase bem curta.`;
+
+  const voiceName: 'Charon' | 'Fenrir' = isGorilla ? 'Fenrir' : 'Charon';
+  const voiceStyle = isGorilla
+    ? 'Deep, booming, loud, fierce Brazilian Portuguese giant gorilla king villain, roaring energy, funny and arrogant'
+    : isFireDragon
+      ? 'Deep, gravelly, theatrical, menacing Brazilian Portuguese fire dragon boss villain, energetic and sarcastic with dramatic swagger'
+      : 'Deep, commanding, theatrical, sarcastic Brazilian Portuguese cybernetic villain boss, energetic and dramatic';
+
+  const systemInstruction = `Você é ${bossName}, o CHEFÃO VILÃO (${bossPersona}) em uma live brasileira do TikTok para todas as idades. Fale em português do Brasil, rápido, teatral, engraçado e provocador.${loreRule} PROIBIDO usar palavrões, xingamentos pesados ou ofensas. ${addressRule} Máximo de 8 palavras, pronto para falar em voz alta.`;
+
+  return {
+    ok: true,
+    data: {
+      username,
+      message,
+      context,
+      bossName,
+      bossPersona,
+      source,
+      isFireDragon,
+      isGorilla,
+      voiceName,
+      voiceStyle,
+      prompt,
+      systemInstruction,
+    },
+  };
+}
+
+async function generateBossReplyText(params: PreparedBossVoice): Promise<string> {
+  const textInteraction = await withBossTimeout(
+    ai.interactions.create({
+      model: 'gemini-3.5-flash-lite',
+      input: params.prompt,
+      system_instruction: params.systemInstruction,
+      generation_config: { thinking_level: 'minimal' },
+      store: false,
+    }),
+    8500,
+    'TEXT_TIMEOUT'
+  );
+  return (textInteraction.output_text || '')
+    .replace(/@@+/g, '@')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function openBossTtsStream(
+  modelId: 'gemini-3.8-flash-tts' | 'gemini-3.8-flash-lite-tts',
+  reply: string,
+  voiceName: 'Charon' | 'Fenrir',
+  voiceStyle: string
+) {
+  const cleanText = reply.replace(/@/g, '');
+  return withBossTimeout(
+    audioAi.interactions.create({
+      model: modelId,
+      input: [
+        {
+          type: 'text',
+          text: cleanText,
+          annotations: [
+            {
+              type: 'speech_metadata',
+              style: voiceStyle,
+            },
+          ],
+        },
+      ],
+      response_format: { type: 'audio' },
+      generation_config: {
+        speech_config: [
+          {
+            language: 'pt-BR',
+            voice: voiceName,
+          },
+        ],
+      },
+      stream: true,
+      store: false,
+    }),
+    12000,
+    'TTS_TIMEOUT'
+  );
+}
+
+function mapBossVoiceError(err: unknown): { status: number; message: string } {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const status = /RESOURCE_EXHAUSTED|429/i.test(raw)
+    ? 429
+    : /API_KEY_INVALID|PERMISSION_DENIED|403|401/i.test(raw)
+      ? 403
+      : 502;
+  const message =
+    status === 429
+      ? 'Limite de uso atingido. Aguarde um instante ou confira sua cota em Settings > Secrets.'
+      : status === 403
+        ? 'Verifique a chave Gemini em Settings > Secrets.'
+        : raw === 'TEXT_TIMEOUT'
+          ? 'O Chefão IA demorou para responder. Tente novamente.'
+          : `Erro do Chefão IA: ${raw.slice(0, 140)}`;
+  return { status, message };
+}
+
+function formatTtsErrorMessage(primaryRaw: string, fallbackRaw = ''): string {
+  const combined = `${primaryRaw} ${fallbackRaw}`;
+  return /429|RESOURCE_EXHAUSTED|rate limit/i.test(combined)
+    ? 'Limite diário da voz IA atingido. Confira o plano da chave em Settings > Secrets.'
+    : /TTS_TIMEOUT/.test(primaryRaw)
+      ? 'Voz IA demorou demais nesta frase.'
+      : `Falha na voz IA: ${primaryRaw.slice(0, 100)}`;
+}
+
+// Endpoint SSE de baixa latência: envia o texto na hora (~1s) e transmite chunks PCM 24kHz em tempo real
+app.post('/api/boss-voice-stream', async (req, res) => {
+  const now = Date.now();
+  if (now - lastBossVoiceAt < 400) {
+    res.status(429).json({ error: 'O Chefão está respirando! Aguarde um instante.' });
     return;
   }
 
+  const prepared = prepareBossVoiceRequest(req.body);
+  if (prepared.ok === false) {
+    res.status(prepared.status).json({ error: prepared.error });
+    return;
+  }
+  const params = prepared.data;
+  lastBossVoiceAt = now;
+
+  let clientClosed = false;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+    }
+  });
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const sendEvent = (event: string, payload: Record<string, unknown>) => {
+    if (clientClosed || res.writableEnded) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  try {
+    const reply = await generateBossReplyText(params);
+    if (!reply) {
+      sendEvent('error', { error: 'O Chefão IA ficou sem resposta desta vez.' });
+      res.end();
+      return;
+    }
+
+    // Mostra o balão do chefão imediatamente antes mesmo do áudio terminar de sintetizar
+    sendEvent('meta', { reply, voice: params.voiceName });
+    if (clientClosed) {
+      res.end();
+      return;
+    }
+
+    const streamModel = async (modelId: 'gemini-3.8-flash-tts' | 'gemini-3.8-flash-lite-tts') => {
+      let chunkCount = 0;
+      const stream = await openBossTtsStream(modelId, reply, params.voiceName, params.voiceStyle);
+      for await (const ev of stream) {
+        if (clientClosed) break;
+        if (ev.event_type === 'step.delta' && ev.delta?.type === 'audio' && ev.delta?.data) {
+          chunkCount++;
+          sendEvent('audio', { data: ev.delta.data, sampleRate: 24000 });
+        }
+      }
+      return chunkCount;
+    };
+
+    let chunksSent = 0;
+    try {
+      chunksSent = await streamModel('gemini-3.8-flash-tts');
+    } catch (ttsErr: unknown) {
+      const raw = ttsErr instanceof Error ? ttsErr.message : String(ttsErr || '');
+      console.warn('[BOSS VOICE STREAM FLASH-TTS ERROR]', raw);
+      if (!clientClosed && chunksSent === 0) {
+        try {
+          chunksSent = await streamModel('gemini-3.8-flash-lite-tts');
+        } catch (liteErr: unknown) {
+          const liteRaw = liteErr instanceof Error ? liteErr.message : String(liteErr || '');
+          console.warn('[BOSS VOICE STREAM LITE-TTS ERROR]', liteRaw);
+          sendEvent('error', { error: formatTtsErrorMessage(raw, liteRaw) });
+          res.end();
+          return;
+        }
+      }
+    }
+
+    if (!clientClosed && chunksSent === 0) {
+      sendEvent('error', { error: 'Voz IA não retornou áudio desta vez.' });
+    } else {
+      sendEvent('done', { chunks: chunksSent });
+    }
+    res.end();
+  } catch (err: unknown) {
+    const mapped = mapBossVoiceError(err);
+    console.warn('[BOSS VOICE STREAM ERROR]', err instanceof Error ? err.message : String(err || ''));
+    sendEvent('error', { error: mapped.message });
+    res.end();
+  }
+});
+
+// Endpoint JSON completo mantido como fallback
+app.post('/api/boss-voice', async (req, res) => {
+  const now = Date.now();
+  if (now - lastBossVoiceAt < 400) {
+    res.status(429).json({ error: 'O Chefão está respirando! Aguarde um instante.' });
+    return;
+  }
+
+  const prepared = prepareBossVoiceRequest(req.body);
+  if (prepared.ok === false) {
+    res.status(prepared.status).json({ error: prepared.error });
+    return;
+  }
+  const params = prepared.data;
   lastBossVoiceAt = now;
 
   try {
-    const prompt = context
-      ? `Contexto: ${context}\nComentário de @${username}: "${message}"`
-      : `Comentário de @${username} no chat da live: "${message}"`;
-
-    const textInteraction = await ai.interactions.create({
-      model: 'gemini-3.5-flash-lite',
-      input: prompt,
-      system_instruction:
-        `Você é ${bossName}, o CHEFÃO VILÃO (${bossPersona}) em uma live brasileira do TikTok. Fale sempre em português do Brasil, teatral, engraçado e desafiador (sem palavrões). Cite @${username} e responda ao comentário dele em APENAS 1 frase curta (máximo de 18 palavras), pronta para falar em voz alta.`,
-      generation_config: { thinking_level: 'minimal' },
-      store: false,
-    });
-
-    const reply = (textInteraction.output_text || '').replace(/\s+/g, ' ').trim();
+    const reply = await generateBossReplyText(params);
     if (!reply) {
       res.status(502).json({ error: 'O Chefão IA ficou sem resposta desta vez.' });
       return;
     }
 
     let audioBase64: string | null = null;
-    let mimeType = 'audio/wav';
+    const mimeType = 'audio/wav';
     let ttsError: string | null = null;
 
+    const synthAll = async (modelId: 'gemini-3.8-flash-tts' | 'gemini-3.8-flash-lite-tts') => {
+      const stream = await openBossTtsStream(modelId, reply, params.voiceName, params.voiceStyle);
+      const chunks: Buffer[] = [];
+      for await (const ev of stream) {
+        if (ev.event_type === 'step.delta' && ev.delta?.type === 'audio' && ev.delta?.data) {
+          chunks.push(Buffer.from(ev.delta.data, 'base64'));
+        }
+      }
+      if (chunks.length === 0) return null;
+      return wrapPcmAsWav(Buffer.concat(chunks), 24000).toString('base64');
+    };
+
     try {
-      const ttsPromise = audioAi.interactions.create({
-        model: 'gemini-3.8-flash-lite-tts',
-        input: [
-          {
-            type: 'text',
-            text: reply.replace(/@/g, ''),
-            annotations: [
-              {
-                type: 'speech_metadata',
-                style: 'Deep, theatrical, sarcastic Brazilian Portuguese final boss villain',
-              },
-            ],
-          },
-        ],
-        response_format: { type: 'audio' },
-        generation_config: {
-          speech_config: [
-            {
-              language: 'pt-BR',
-              voice: 'Fenrir',
-            },
-          ],
-        },
-        store: false,
-      });
-
-      const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('TTS_TIMEOUT')), 12000)
-      );
-
-      const ttsInteraction = await Promise.race([ttsPromise, timeoutPromise]);
-      if (ttsInteraction.output_audio?.data) {
-        audioBase64 = ttsInteraction.output_audio.data;
-        mimeType = ttsInteraction.output_audio.mime_type || 'audio/wav';
-      } else {
-        ttsError = 'Resposta gerada sem áudio.';
+      audioBase64 = await synthAll('gemini-3.8-flash-tts');
+      if (!audioBase64) {
+        console.warn('[BOSS VOICE] flash-tts returned empty stream');
+        ttsError = 'Voz IA não retornou áudio desta vez.';
       }
     } catch (ttsErr: unknown) {
       const raw = ttsErr instanceof Error ? ttsErr.message : String(ttsErr || '');
-      ttsError = raw === 'TTS_TIMEOUT'
-        ? 'Voz IA demorou demais nesta frase.'
-        : `Falha na síntese de voz: ${raw.slice(0, 110)}`;
+      console.warn('[BOSS VOICE FLASH-TTS ERROR]', raw);
+      try {
+        audioBase64 = await synthAll('gemini-3.8-flash-lite-tts');
+      } catch (liteErr: unknown) {
+        const liteRaw = liteErr instanceof Error ? liteErr.message : String(liteErr || '');
+        console.warn('[BOSS VOICE LITE-TTS ERROR]', liteRaw);
+        ttsError = formatTtsErrorMessage(raw, liteRaw);
+      }
     }
 
     res.json({ reply, audioBase64, mimeType, ttsError });
   } catch (err: unknown) {
-    const raw = err instanceof Error ? err.message : String(err || '');
-    const status = /RESOURCE_EXHAUSTED|429/i.test(raw)
-      ? 429
-      : /API_KEY_INVALID|PERMISSION_DENIED|403|401/i.test(raw)
-        ? 403
-        : 502;
-    const messageOut =
-      status === 429
-        ? 'Limite de uso atingido. Aguarde um instante ou confira sua cota em Settings > Secrets.'
-        : status === 403
-          ? 'Verifique a chave Gemini em Settings > Secrets.'
-          : `Erro do Chefão IA: ${raw.slice(0, 140)}`;
-    res.status(status).json({ error: messageOut });
+    const mapped = mapBossVoiceError(err);
+    console.warn('[BOSS VOICE ERROR]', err instanceof Error ? err.message : String(err || ''));
+    res.status(mapped.status).json({ error: mapped.message });
   }
 });
 
@@ -578,6 +834,20 @@ app.post('/api/live/connect', async (req, res) => {
 });
 
 async function startServer(): Promise<void> {
+  // Garante que qualquer Service Worker antigo travado no navegador se desinstale sozinho
+  app.get('/sw.js', (_req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.send(
+      "self.addEventListener('install',()=>self.skipWaiting());" +
+      "self.addEventListener('activate',e=>e.waitUntil(" +
+      "caches.keys().then(ks=>Promise.all(ks.map(k=>caches.delete(k))))" +
+      ".then(()=>self.registration.unregister())" +
+      ".then(()=>self.clients.matchAll({type:'window'}))" +
+      ".then(cs=>cs.forEach(c=>c.navigate(c.url)))));"
+    );
+  });
+
   if (!IS_PROD) {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false },

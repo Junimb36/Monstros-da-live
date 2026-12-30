@@ -147,6 +147,8 @@ interface SharedLocomotionPack {
 }
 
 let sharedLocomotionPromise: Promise<SharedLocomotionPack | null> | null = null;
+let sharedPitchPromise: Promise<SharedLocomotionPack | null> | null = null;
+const MIH_PITCH_GLB_URL = '/assets/mih/police_officer_3d.glb';
 
 function cleanBoneKey(name: string): string {
   return name.replace(/^mixamorig:/i, '').replace(/^mixamorig/i, '').replace(/:/g, '');
@@ -617,6 +619,46 @@ function loadSharedLocomotionPack(): Promise<SharedLocomotionPack | null> {
     )
     .catch(() => null);
   return sharedLocomotionPromise;
+}
+
+function loadSharedPitchPack(): Promise<SharedLocomotionPack | null> {
+  if (sharedPitchPromise) return sharedPitchPromise;
+  sharedPitchPromise = fetch(MIH_PITCH_GLB_URL)
+    .then((res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.arrayBuffer();
+    })
+    .then(
+      (buf) =>
+        new Promise<SharedLocomotionPack | null>((resolve) => {
+          const tempLoader = new GLTFLoader();
+          tempLoader.parse(
+            buf,
+            '',
+            (gltf) => {
+              const srcScene = gltf.scene;
+              const { restLocal, restWorld, armDirs } = captureMixamoRestPose(srcScene);
+              const clips = new Map<string, THREE.AnimationClip>();
+              for (const clip of gltf.animations || []) {
+                const lower = clip.name.toLowerCase();
+                if (lower === 'pitch_baseball') {
+                  clips.set(lower, clip);
+                }
+              }
+              resolve({
+                srcScene,
+                srcRestLocal: restLocal,
+                srcRestWorld: restWorld,
+                srcArmDirs: armDirs,
+                clips,
+              });
+            },
+            () => resolve(null)
+          );
+        })
+    )
+    .catch(() => null);
+  return sharedPitchPromise;
 }
 
 /**
@@ -2943,6 +2985,28 @@ async function loadRigForHero(
                   },
                 });
               }
+              void loadSharedPitchPack().then((pack) => {
+                if (!pack || !isStillActive() || !mixer) return;
+                const restY = hipsBone ? hipsBone.position.y : 0.52;
+                const restX = hipsBone ? hipsBone.position.x : 0;
+                const restZ = hipsBone ? hipsBone.position.z : 0;
+                const retargeted = retargetMixamoClipOntoTarget(
+                  pack,
+                  'pitch_baseball',
+                  model,
+                  restY,
+                  restX,
+                  restZ
+                );
+                if (retargeted) {
+                  const act = mixer.clipAction(retargeted);
+                  actionsByName.set('pitch_baseball', act);
+                }
+                if (activeRigRef) {
+                  activeRigRef.activeClipKey = '';
+                  activeRigRef.lastFrameAtMs = 0;
+                }
+              });
               void loadSharedLocomotionPack().then((pack) => {
                 if (!pack || !isStillActive() || !mixer) return;
                 const restY = hipsBone ? hipsBone.position.y : 0.52;
@@ -4178,15 +4242,26 @@ export function drawHero3DIfEquipped(
       rig.inner.rotation.x = 0;
     } else if (rig.mixer && rig.modelId === 'builtin_wilhinha_3d' && rig.actionsByName.size > 0) {
       const isCastingPoison = (hero.wilhinhaCastTimer || 0) > 0.04;
-      const isFiringWater = !isMoving && ((hero.wilhinhaShotTimer || 0) > 0.04 || isAttacking || isCastingPoison);
-      const showGun = !hero.dead;
+      const isFiringWater = !isMoving && ((hero.wilhinhaShotTimer || 0) > 0.04 || isAttacking);
+      const showGun = !hero.dead && !isCastingPoison;
       const hasPlatiniFire = rig.actionsByName.has('platini_fire');
       const hasPlatiniRun = rig.actionsByName.has('platini_run');
       const hasPlatiniWalk = rig.actionsByName.has('platini_walk');
+      const hasPitch = rig.actionsByName.has('pitch_baseball');
       const moveSpeedH = Math.hypot(rig.smoothVx, rig.smoothVy);
       let wLift = 0;
 
-      if (isMoving) {
+      if (isCastingPoison && hasPitch) {
+        // Pose de arremessador de beisebol ao lançar a Bexiga d'Água Venenosa!
+        playNamedClip(rig, 'pitch_baseball', {
+          key: 'wilhinha_pitch_balloon',
+          loop: false,
+          clamp: true,
+          startAt: 0.92,
+          timeScale: 1.15,
+          fade: 0.1,
+        });
+      } else if (isMoving) {
         if (moveSpeedH > 55 && hasPlatiniRun) {
           playNamedClip(rig, 'platini_run', {
             key: 'wilhinha_p_run',

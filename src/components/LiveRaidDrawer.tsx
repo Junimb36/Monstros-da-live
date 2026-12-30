@@ -18,7 +18,7 @@ import {
   ALL_RAID_HEROES,
   BOSS_PRESETS,
   BossId,
-  DamageRankEntry,
+  RankEntry,
   RaidSkillKind,
 } from '../game/liveRaidEngine';
 import { HeroId } from '../game/types';
@@ -52,7 +52,8 @@ interface LiveRaidDrawerProps {
   likeDamagePendingHeal: number;
   isFullscreen: boolean;
   autoSimRunning: boolean;
-  topDamagers: DamageRankEntry[];
+  topCoins: RankEntry[];
+  topLikes: RankEntry[];
   onSelectBoss: (bossId: BossId) => void;
   onOpenStartModal: () => void;
   onApplyBossHp: (hp: number) => void;
@@ -63,7 +64,7 @@ interface LiveRaidDrawerProps {
   onSetLikeRegenInterval: (seconds: number) => void;
   onToggleFullscreen: () => void;
   onToggleAutoSim: () => void;
-  onResetDamageBoard: () => void;
+  onResetRankings: () => void;
   cameraBgOn: boolean;
   cameraFit: 'contain' | 'cover';
   cameraZoom: number;
@@ -81,7 +82,10 @@ interface LiveRaidDrawerProps {
   bossVoiceBusy: boolean;
   bossVoiceVolume: number;
   bossVoiceLastReply: string | null;
+  bossVoiceLastChat?: string | null;
   bossVoiceError: string | null;
+  bossVoiceAudioBlocked?: boolean;
+  onUnlockBossVoice?: () => void;
   onToggleBossVoice: () => void;
   onSetBossVoiceVolume: (vol: number) => void;
   onTestBossVoice: (username: string, message: string) => void;
@@ -112,7 +116,8 @@ export const LiveRaidDrawer: React.FC<LiveRaidDrawerProps> = ({
   likeDamagePendingHeal,
   isFullscreen,
   autoSimRunning,
-  topDamagers,
+  topCoins,
+  topLikes,
   onSelectBoss,
   onOpenStartModal,
   onApplyBossHp,
@@ -123,7 +128,7 @@ export const LiveRaidDrawer: React.FC<LiveRaidDrawerProps> = ({
   onSetLikeRegenInterval,
   onToggleFullscreen,
   onToggleAutoSim,
-  onResetDamageBoard,
+  onResetRankings,
   cameraBgOn,
   cameraFit,
   cameraZoom,
@@ -141,7 +146,10 @@ export const LiveRaidDrawer: React.FC<LiveRaidDrawerProps> = ({
   bossVoiceBusy,
   bossVoiceVolume,
   bossVoiceLastReply,
+  bossVoiceLastChat,
   bossVoiceError,
+  bossVoiceAudioBlocked,
+  onUnlockBossVoice,
   onToggleBossVoice,
   onSetBossVoiceVolume,
   onTestBossVoice,
@@ -476,7 +484,7 @@ export const LiveRaidDrawer: React.FC<LiveRaidDrawerProps> = ({
                     : 'bg-slate-900 text-slate-400 hover:bg-slate-800'
                 }`}
               >
-                Top 3: {showTop3 ? 'Visível' : 'Oculto'}
+                Rankings: {showTop3 ? 'Visível' : 'Oculto'}
               </button>
             </div>
             <div className="flex items-center gap-1.5 text-[11px] text-slate-300">
@@ -588,6 +596,20 @@ export const LiveRaidDrawer: React.FC<LiveRaidDrawerProps> = ({
                 {bossVoiceBusy ? 'Falando...' : 'Testar voz'}
               </button>
             </div>
+            {bossVoiceAudioBlocked && onUnlockBossVoice && (
+              <button
+                type="button"
+                onClick={onUnlockBossVoice}
+                className="w-full rounded-lg bg-amber-400 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-amber-300"
+              >
+                Liberar áudio da voz
+              </button>
+            )}
+            {bossVoiceLastChat && (
+              <p className="truncate text-[11px] text-slate-400">
+                Chat: {bossVoiceLastChat}
+              </p>
+            )}
             {bossVoiceLastReply && (
               <p className="text-[11px] leading-snug text-purple-200">
                 “{bossVoiceLastReply}”
@@ -719,14 +741,14 @@ export const LiveRaidDrawer: React.FC<LiveRaidDrawerProps> = ({
             </form>
           </section>
 
-          {/* Ranking de Dano */}
-          <section className="space-y-2">
+          {/* Rankings de Moedas e Likes */}
+          <section className="space-y-4">
             <div className="flex items-center justify-between">
-              <h3 className="text-xs font-bold text-slate-100">Top dano da live</h3>
-              {topDamagers.length > 0 && (
+              <h3 className="text-xs font-bold text-slate-100">Rankings da live</h3>
+              {(topCoins.length > 0 || topLikes.length > 0) && (
                 <button
                   type="button"
-                  onClick={onResetDamageBoard}
+                  onClick={onResetRankings}
                   className="flex items-center gap-1 text-[11px] text-slate-400 hover:text-white"
                 >
                   <RotateCcw className="h-3 w-3" />
@@ -734,27 +756,52 @@ export const LiveRaidDrawer: React.FC<LiveRaidDrawerProps> = ({
                 </button>
               )}
             </div>
-            {topDamagers.length === 0 ? (
-              <p className="text-[11px] text-slate-500">
-                Nenhum presente recebido ainda.
-              </p>
-            ) : (
-              <ul className="divide-y divide-slate-800/70">
-                {topDamagers.map((entry, idx) => (
-                  <li
-                    key={entry.displayName}
-                    className="flex items-center justify-between py-1.5 text-xs"
-                  >
-                    <span className="truncate font-semibold text-slate-100">
-                      {idx + 1}. {entry.displayName}
-                    </span>
-                    <span className="font-mono tabular-nums text-amber-300">
-                      {entry.totalDamage.toLocaleString('pt-BR')}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
+
+            <div className="space-y-1.5">
+              <h4 className="text-[11px] font-bold text-amber-300">Top Moedas</h4>
+              {topCoins.length === 0 ? (
+                <p className="text-[11px] text-slate-500">Nenhuma moeda recebida ainda.</p>
+              ) : (
+                <ul className="divide-y divide-slate-800/70">
+                  {topCoins.map((entry, idx) => (
+                    <li
+                      key={entry.displayName}
+                      className="flex items-center justify-between py-1 text-xs"
+                    >
+                      <span className="truncate font-semibold text-slate-100">
+                        {idx + 1}. {entry.displayName}
+                      </span>
+                      <span className="font-mono tabular-nums text-amber-300">
+                        {entry.total.toLocaleString('pt-BR')}m
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              <h4 className="text-[11px] font-bold text-rose-300">Top Likes</h4>
+              {topLikes.length === 0 ? (
+                <p className="text-[11px] text-slate-500">Nenhum like recebido ainda.</p>
+              ) : (
+                <ul className="divide-y divide-slate-800/70">
+                  {topLikes.map((entry, idx) => (
+                    <li
+                      key={entry.displayName}
+                      className="flex items-center justify-between py-1 text-xs"
+                    >
+                      <span className="truncate font-semibold text-slate-100">
+                        {idx + 1}. {entry.displayName}
+                      </span>
+                      <span className="font-mono tabular-nums text-rose-300">
+                        {entry.total.toLocaleString('pt-BR')}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           </section>
         </div>
       </aside>

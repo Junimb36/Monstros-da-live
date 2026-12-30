@@ -8,15 +8,6 @@ export interface BossVoiceSpeech {
   error?: string | null;
 }
 
-export interface BossVoiceRequestResult {
-  ok?: boolean;
-  reply?: string;
-  audioBase64?: string | null;
-  mimeType?: string;
-  ttsError?: string | null;
-  error?: string;
-}
-
 type Listener = (state: {
   activeSpeech: BossVoiceSpeech | null;
   busy: boolean;
@@ -24,22 +15,114 @@ type Listener = (state: {
   audioBlocked: boolean;
 }) => void;
 
-function base64ToArrayBuffer(base64: string): ArrayBuffer {
-  const binary = window.atob(base64);
+type BossVoiceSource = 'chat' | 'event' | 'idle';
+type BossVoicePriority = 'chat' | 'event' | 'idle' | 'manual';
+
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAAAAA==';
+
+function sanitizeBase64(input: string): string {
+  const stripped = input.replace(/^data:[^;]+;base64,/i, '');
+  return stripped.replace(/\s+/g, '');
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binary = window.atob(sanitizeBase64(base64));
   const len = binary.length;
   const bytes = new Uint8Array(len);
   for (let i = 0; i < len; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return bytes.buffer;
+  return bytes;
+}
+
+function base64ToArrayBuffer(base64: string): ArrayBuffer {
+  return base64ToUint8Array(base64).buffer as ArrayBuffer;
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return window.btoa(binary);
+}
+
+function wrapPcmBytesAsWav(chunks: Uint8Array[], sampleRate = 24000): Uint8Array {
+  const totalPcmLen = chunks.reduce((acc, c) => acc + c.byteLength, 0);
+  const out = new Uint8Array(44 + totalPcmLen);
+  const view = new DataView(out.buffer);
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) out[offset + i] = s.charCodeAt(i);
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + totalPcmLen, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, totalPcmLen, true);
+  let pos = 44;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.byteLength;
+  }
+  return out;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, fallbackError = 'TIMEOUT'): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(fallbackError)), ms);
+    promise.then(
+      (val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function decodePcmL16(ctx: AudioContext, buf: ArrayBuffer, mimeType: string): AudioBuffer {
+  const rateMatch = mimeType.match(/rate=(\d+)/i);
+  const sampleRate = rateMatch ? Math.max(8000, Math.min(48000, Number(rateMatch[1]) || 24000)) : 24000;
+  const samples = Math.floor(buf.byteLength / 2);
+  const view = new DataView(buf);
+  const audioBuffer = ctx.createBuffer(1, Math.max(1, samples), sampleRate);
+  const channel = audioBuffer.getChannelData(0);
+  for (let i = 0; i < samples; i++) {
+    channel[i] = view.getInt16(i * 2, true) / 32768;
+  }
+  return audioBuffer;
 }
 
 class BossVoiceController {
   private audioCtx: AudioContext | null = null;
   private activeSource: AudioBufferSourceNode | null = null;
+  private activeStreamSources = new Set<AudioBufferSourceNode>();
   private activeGain: GainNode | null = null;
   private persistentAudioEl: HTMLAudioElement | null = null;
+  private elPrimed = false;
+  private ctxPrimed = false;
   private activeBlobUrl: string | null = null;
+  private resolveActivePlayback: (() => void) | null = null;
+  private pendingBlockedAudio: {
+    base64: string;
+    mimeType: string;
+    reply: string;
+    username: string;
+    message: string;
+  } | null = null;
   private queue: Array<{
     username: string;
     message: string;
@@ -47,45 +130,122 @@ class BossVoiceController {
     bossName?: string;
     bossPersona?: string;
     force?: boolean;
+    priority: BossVoicePriority;
+    source: BossVoiceSource;
   }> = [];
   private processing = false;
   private activeSpeech: BossVoiceSpeech | null = null;
   private lastError: string | null = null;
   private audioBlocked = false;
-  private lastSpokenAt = 0;
+  private lastSpokenAt = Date.now();
   private nextId = 1;
   private volume = 0.92;
   private hideTimer: number | null = null;
   private retryTimer: number | null = null;
+  private abortController: AbortController | null = null;
   private listeners = new Set<Listener>();
 
-  /** Desbloqueia AudioContext + HTMLAudioElement persistente dentro do toque/clique do usuário. */
+  getLastActivityAt(): number {
+    return this.lastSpokenAt;
+  }
+
+  /** Desbloqueia AudioContext + HTMLAudioElement com áudio silencioso dentro do toque do usuário. */
   unlock() {
     try {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (AudioCtx) {
-        if (!this.audioCtx) {
+        if (!this.audioCtx || this.audioCtx.state === 'closed') {
           this.audioCtx = new AudioCtx();
+          this.ctxPrimed = false;
         }
         if (this.audioCtx.state === 'suspended') {
           void this.audioCtx.resume().catch(() => {});
         }
+        if (!this.ctxPrimed) {
+          try {
+            const silent = this.audioCtx.createBuffer(1, 1, this.audioCtx.sampleRate || 24000);
+            const src = this.audioCtx.createBufferSource();
+            src.buffer = silent;
+            src.connect(this.audioCtx.destination);
+            src.start(0);
+            this.ctxPrimed = true;
+          } catch {
+            // Ignore primer errors
+          }
+        }
       }
+
       if (!this.persistentAudioEl) {
         const el = new Audio();
         el.preload = 'auto';
+        el.setAttribute('playsinline', 'true');
         this.persistentAudioEl = el;
       }
-      if (this.audioBlocked) {
+
+      if (!this.elPrimed && this.persistentAudioEl && !this.activeBlobUrl) {
+        const el = this.persistentAudioEl;
+        el.src = SILENT_WAV_DATA_URI;
+        el.volume = 0.01;
+        const p = el.play();
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            el.pause();
+            el.currentTime = 0;
+            el.volume = this.volume;
+            this.elPrimed = true;
+          }).catch(() => {
+            el.volume = this.volume;
+          });
+        }
+      }
+
+      const wasBlocked = this.audioBlocked;
+      if (wasBlocked) {
         this.audioBlocked = false;
         this.lastError = null;
         this.emit();
       }
+
+      if (this.pendingBlockedAudio && !this.processing) {
+        const pending = this.pendingBlockedAudio;
+        this.pendingBlockedAudio = null;
+        void this.replayBlocked(pending);
+      }
     } catch {
       // Ignore unlock errors
     }
+  }
+
+  private async replayBlocked(pending: {
+    base64: string;
+    mimeType: string;
+    reply: string;
+    username: string;
+    message: string;
+  }) {
+    const speechId = this.nextId++;
+    this.activeSpeech = {
+      id: speechId,
+      username: pending.username,
+      message: pending.message,
+      reply: pending.reply,
+      loading: false,
+      speaking: true,
+      error: null,
+    };
+    this.emit();
+    const played = await this.playAudioRobust(pending.base64, pending.mimeType);
+    if (!played && !this.audioBlocked && !this.lastError) {
+      this.lastError = 'Não foi possível reproduzir a voz do Chefão.';
+    }
+    this.lastSpokenAt = Date.now();
+    if (this.activeSpeech && this.activeSpeech.id === speechId) {
+      this.activeSpeech = { ...this.activeSpeech, speaking: false };
+      this.emit();
+    }
+    this.scheduleHide(2600);
   }
 
   subscribe(fn: Listener): () => void {
@@ -122,9 +282,27 @@ class BossVoiceController {
     }
   }
 
+  private ensureAudioContext(): AudioContext | null {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!this.audioCtx || this.audioCtx.state === 'closed') {
+      this.audioCtx = new AudioCtx();
+      this.ctxPrimed = false;
+    }
+    return this.audioCtx;
+  }
+
   private stopCurrentPlayback() {
+    if (this.resolveActivePlayback) {
+      const done = this.resolveActivePlayback;
+      this.resolveActivePlayback = null;
+      done();
+    }
     if (this.activeSource) {
       try {
+        this.activeSource.onended = null;
         this.activeSource.stop();
         this.activeSource.disconnect();
       } catch {
@@ -132,8 +310,21 @@ class BossVoiceController {
       }
       this.activeSource = null;
     }
+    for (const src of this.activeStreamSources) {
+      try {
+        src.onended = null;
+        src.stop();
+        src.disconnect();
+      } catch {
+        // Ignore
+      }
+    }
+    this.activeStreamSources.clear();
+    this.activeGain = null;
     if (this.persistentAudioEl) {
       try {
+        this.persistentAudioEl.onended = null;
+        this.persistentAudioEl.onerror = null;
         this.persistentAudioEl.pause();
       } catch {
         // Ignore
@@ -147,17 +338,19 @@ class BossVoiceController {
       }
       this.activeBlobUrl = null;
     }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // Ignore
-      }
-    }
   }
 
   clearQueue() {
     this.queue = [];
+    this.pendingBlockedAudio = null;
+    if (this.abortController) {
+      try {
+        this.abortController.abort();
+      } catch {
+        // Ignore
+      }
+      this.abortController = null;
+    }
     this.stopCurrentPlayback();
     if (this.hideTimer !== null) {
       window.clearTimeout(this.hideTimer);
@@ -174,34 +367,56 @@ class BossVoiceController {
   enqueue(
     username: string,
     message: string,
-    opts?: { context?: string; bossName?: string; bossPersona?: string; force?: boolean }
+    opts?: {
+      context?: string;
+      bossName?: string;
+      bossPersona?: string;
+      force?: boolean;
+      priority?: BossVoicePriority;
+      source?: BossVoiceSource;
+    }
   ) {
-    const cleanUser = (username || 'Espectador').trim().slice(0, 24) || 'Espectador';
-    const cleanMsg = (message || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const cleanUser =
+      (username || 'Espectador')
+        .replace(/^@+/, '')
+        .trim()
+        .slice(0, 24) || 'Espectador';
+    const cleanMsg = (message || '').replace(/\s+/g, ' ').trim().slice(0, 140);
     if (!cleanMsg) return;
 
+    const priority: BossVoicePriority = opts?.priority
+      ? opts.priority
+      : opts?.force
+        ? 'manual'
+        : 'chat';
+    const source: BossVoiceSource = opts?.source
+      ? opts.source
+      : priority === 'event'
+        ? 'event'
+        : priority === 'idle'
+          ? 'idle'
+          : 'chat';
     const now = Date.now();
-    if (!opts?.force) {
-      if (this.processing && now - this.lastSpokenAt < 1800) {
-        // Atualiza a fila com o comentário mais recente em vez de ignorar tudo
-        this.queue = [
-          {
-            username: cleanUser,
-            message: cleanMsg,
-            context: opts?.context,
-            bossName: opts?.bossName,
-            bossPersona: opts?.bossPersona,
-            force: false,
-          },
-        ];
+
+    if (priority === 'manual' || opts?.force) {
+      this.queue = [];
+    } else if (priority === 'idle') {
+      // Provocação de silêncio só entra se não houver nada acontecendo
+      if (this.processing || this.queue.length > 0 || now - this.lastSpokenAt < 22000) {
         return;
       }
-      if (this.queue.length >= 2) {
-        this.queue.shift();
+    } else if (priority === 'event') {
+      // Eventos automáticos da batalha nunca atrapalham o chat real nem spammam a voz
+      if (this.processing || this.queue.length > 0 || now - this.lastSpokenAt < 9000) {
+        return;
       }
     } else {
-      // Teste manual fura a fila para resposta imediata
-      this.queue = [];
+      // Mantém só o comentário mais recente do chat para respostas sempre rápidas e atuais
+      this.queue = this.queue.filter((q) => q.priority === 'manual');
+    }
+
+    if (priority === 'chat' || priority === 'manual') {
+      this.lastSpokenAt = now;
     }
 
     this.queue.push({
@@ -211,6 +426,8 @@ class BossVoiceController {
       bossName: opts?.bossName,
       bossPersona: opts?.bossPersona,
       force: opts?.force,
+      priority,
+      source,
     });
     void this.drain();
   }
@@ -233,12 +450,13 @@ class BossVoiceController {
       window.clearTimeout(this.hideTimer);
       this.hideTimer = null;
     }
-    // Mostra imediatamente o comentário recebido no balão enquanto o Chefão prepara a resposta
+
+    const loadingSpeechId = this.nextId++;
     this.activeSpeech = {
-      id: this.nextId++,
+      id: loadingSpeechId,
       username: item.username,
       message: item.message,
-      reply: `“${item.message}”`,
+      reply: item.source === 'idle' ? '...' : `“${item.message}”`,
       loading: true,
       speaking: false,
       error: null,
@@ -246,33 +464,139 @@ class BossVoiceController {
     this.emit();
 
     let scheduledRetry = false;
+    const controller = new AbortController();
+    this.abortController = controller;
+    const fetchTimeout = window.setTimeout(() => controller.abort(), 30000);
+
+    // Estado de streaming de áudio progressivo (24kHz mono 16-bit LE PCM)
+    let streamSpeechId = loadingSpeechId;
+    let receivedReply = '';
+    let streamSampleRate = 24000;
+    let leftoverByte: number | null = null;
+    let nextStartTime = 0;
+    let lastChunkEndedAt = 0;
+    let streamedChunks = 0;
+    let streamPlaybackStarted = false;
+    let streamGainNode: GainNode | null = null;
+    let streamBassNode: BiquadFilterNode | null = null;
+    let blockedPcmChunks: Uint8Array[] = [];
+    let audioBlockedDuringStream = false;
+    let streamErrorMsg: string | null = null;
+
+    const schedulePcmChunk = async (rawBytes: Uint8Array, sampleRate: number) => {
+      if (rawBytes.byteLength === 0) return;
+      streamSampleRate = sampleRate || 24000;
+
+      // Guarda sempre para fallback de desbloqueio caso autoplay esteja suspenso
+      const ctx = this.ensureAudioContext();
+      if (ctx && ctx.state === 'suspended') {
+        await withTimeout(ctx.resume(), 250, 'RESUME_TIMEOUT').catch(() => {});
+      }
+
+      if (!ctx || ctx.state !== 'running') {
+        audioBlockedDuringStream = true;
+        blockedPcmChunks.push(rawBytes);
+        return;
+      }
+
+      if (!streamPlaybackStarted) {
+        this.stopCurrentPlayback();
+        streamPlaybackStarted = true;
+        this.audioBlocked = false;
+        this.pendingBlockedAudio = null;
+        streamBassNode = ctx.createBiquadFilter();
+        streamBassNode.type = 'lowshelf';
+        streamBassNode.frequency.setValueAtTime(145, ctx.currentTime);
+        streamBassNode.gain.setValueAtTime(3.5, ctx.currentTime);
+        streamGainNode = ctx.createGain();
+        streamGainNode.gain.setValueAtTime(this.volume, ctx.currentTime);
+        streamBassNode.connect(streamGainNode);
+        streamGainNode.connect(ctx.destination);
+        this.activeGain = streamGainNode;
+        nextStartTime = ctx.currentTime + 0.04;
+      }
+
+      // Alinha fronteiras de byte ímpar entre chunks PCM 16-bit LE
+      let combined: Uint8Array;
+      if (leftoverByte !== null) {
+        combined = new Uint8Array(1 + rawBytes.byteLength);
+        combined[0] = leftoverByte;
+        combined.set(rawBytes, 1);
+        leftoverByte = null;
+      } else {
+        combined = rawBytes;
+      }
+      if (combined.byteLength % 2 === 1) {
+        leftoverByte = combined[combined.byteLength - 1];
+        combined = combined.subarray(0, combined.byteLength - 1);
+      }
+      const samples = Math.floor(combined.byteLength / 2);
+      if (samples <= 0) return;
+
+      const audioBuffer = ctx.createBuffer(1, samples, streamSampleRate);
+      const ch = audioBuffer.getChannelData(0);
+      const view = new DataView(combined.buffer, combined.byteOffset, samples * 2);
+      for (let i = 0; i < samples; i++) {
+        ch[i] = view.getInt16(i * 2, true) / 32768;
+      }
+
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuffer;
+      if (streamBassNode) {
+        src.connect(streamBassNode);
+      } else {
+        src.connect(ctx.destination);
+      }
+
+      const startAt = Math.max(ctx.currentTime + 0.025, nextStartTime);
+      nextStartTime = startAt + audioBuffer.duration;
+      lastChunkEndedAt = Math.max(lastChunkEndedAt, nextStartTime);
+      streamedChunks++;
+      this.activeStreamSources.add(src);
+      src.onended = () => {
+        this.activeStreamSources.delete(src);
+      };
+      src.start(startAt);
+    };
+
     try {
-      const res = await fetch('/api/boss-voice', {
+      const res = await fetch('/api/boss-voice-stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           username: item.username,
           message: item.message,
           context: item.context || '',
           bossName: item.bossName || '',
           bossPersona: item.bossPersona || '',
+          source: item.source,
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as BossVoiceRequestResult;
 
       if (res.status === 429) {
         scheduledRetry = true;
         this.queue.unshift(item);
+        this.activeSpeech = {
+          id: this.nextId++,
+          username: item.username,
+          message: item.message,
+          reply: 'Respirando... já vou responder!',
+          loading: true,
+          speaking: false,
+          error: null,
+        };
+        this.emit();
         this.retryTimer = window.setTimeout(() => {
           this.retryTimer = null;
           void this.drain();
-        }, 1800);
+        }, 1400);
         return;
       }
 
-      if (!res.ok || !data.reply) {
-        const msg =
-          data.error || `Erro ao gerar resposta do Chefão IA (HTTP ${res.status}).`;
+      if (!res.ok || !res.body) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        const msg = errData.error || `Erro ao gerar resposta do Chefão IA (HTTP ${res.status}).`;
         this.lastError = msg;
         this.activeSpeech = {
           id: this.nextId++,
@@ -284,55 +608,169 @@ class BossVoiceController {
           error: msg,
         };
         this.emit();
-        this.scheduleHide(5500);
+        this.scheduleHide(5000);
         return;
       }
 
-      this.lastSpokenAt = Date.now();
-      const speechId = this.nextId++;
-      this.activeSpeech = {
-        id: speechId,
-        username: item.username,
-        message: item.message,
-        reply: data.reply,
-        loading: false,
-        speaking: true,
-        error: data.ttsError || null,
-      };
-      if (data.ttsError) {
-        this.lastError = data.ttsError;
-      }
-      this.emit();
+      // Lê eventos SSE progressivamente: `meta` abre o balão já em ~1s; `audio` começa a tocar já no 1º chunk
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = '';
 
-      if (data.audioBase64) {
-        const played = await this.playAudioRobust(data.audioBase64, data.mimeType || 'audio/wav');
-        if (!played && !this.audioBlocked) {
-          await this.speakBrowserFallback(data.reply);
+      const handleSseBlock = async (block: string) => {
+        const lines = block.split('\n');
+        let eventName = 'message';
+        let dataLine = '';
+        for (const line of lines) {
+          if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLine += line.slice(5).trim();
+          }
+        }
+        if (!dataLine) return;
+        let payload: Record<string, unknown>;
+        try {
+          payload = JSON.parse(dataLine) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+
+        if (eventName === 'meta' && typeof payload.reply === 'string') {
+          receivedReply = payload.reply;
+          this.lastSpokenAt = Date.now();
+          streamSpeechId = this.nextId++;
+          this.activeSpeech = {
+            id: streamSpeechId,
+            username: item.username,
+            message: item.message,
+            reply: receivedReply,
+            loading: false,
+            speaking: true,
+            error: null,
+          };
+          this.emit();
+        } else if (eventName === 'audio' && typeof payload.data === 'string') {
+          const sr = typeof payload.sampleRate === 'number' ? payload.sampleRate : 24000;
+          try {
+            const bytes = base64ToUint8Array(payload.data);
+            await schedulePcmChunk(bytes, sr);
+          } catch {
+            // Ignora chunk corrompido isolado
+          }
+        } else if (eventName === 'error' && typeof payload.error === 'string') {
+          streamErrorMsg = payload.error;
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+        sseBuffer = sseBuffer.replace(/\r\n/g, '\n');
+        let sepIdx = sseBuffer.indexOf('\n\n');
+        while (sepIdx !== -1) {
+          const block = sseBuffer.slice(0, sepIdx).trim();
+          sseBuffer = sseBuffer.slice(sepIdx + 2);
+          if (block) await handleSseBlock(block);
+          sepIdx = sseBuffer.indexOf('\n\n');
+        }
+      }
+      if (sseBuffer.trim()) {
+        await handleSseBlock(sseBuffer.trim());
+      }
+
+      if (!receivedReply) {
+        const msg = streamErrorMsg || 'O Chefão IA ficou sem resposta desta vez.';
+        this.lastError = msg;
+        this.activeSpeech = {
+          id: this.nextId++,
+          username: item.username,
+          message: item.message,
+          reply: msg,
+          loading: false,
+          speaking: false,
+          error: msg,
+        };
+        this.emit();
+        this.scheduleHide(4800);
+        return;
+      }
+
+      if (streamPlaybackStarted && streamedChunks > 0 && this.audioCtx) {
+        this.lastError = null;
+        const remainingMs = Math.max(0, Math.ceil((lastChunkEndedAt - this.audioCtx.currentTime) * 1000));
+        if (remainingMs > 0) {
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              window.clearTimeout(timer);
+              if (this.resolveActivePlayback === finish) this.resolveActivePlayback = null;
+              resolve();
+            };
+            const timer = window.setTimeout(finish, Math.min(20000, remainingMs + 140));
+            this.resolveActivePlayback = finish;
+          });
+        }
+      } else if (audioBlockedDuringStream && blockedPcmChunks.length > 0) {
+        const wavBytes = wrapPcmBytesAsWav(blockedPcmChunks, streamSampleRate);
+        const wavBase64 = uint8ArrayToBase64(wavBytes);
+        const played = await this.playAudioRobust(wavBase64, 'audio/wav');
+        if (!played && this.audioBlocked) {
+          this.pendingBlockedAudio = {
+            base64: wavBase64,
+            mimeType: 'audio/wav',
+            reply: receivedReply,
+            username: item.username,
+            message: item.message,
+          };
+        } else if (played) {
+          this.lastError = null;
         }
       } else {
-        await this.speakBrowserFallback(data.reply);
+        this.lastError = streamErrorMsg || 'Voz IA indisponível neste momento.';
+        if (this.activeSpeech && this.activeSpeech.id === streamSpeechId) {
+          this.activeSpeech = {
+            ...this.activeSpeech,
+            speaking: false,
+            error: this.lastError,
+          };
+          this.emit();
+        }
       }
 
-      if (this.activeSpeech && this.activeSpeech.id === speechId) {
+      this.lastSpokenAt = Date.now();
+      if (this.activeSpeech && this.activeSpeech.id === streamSpeechId) {
         this.activeSpeech = { ...this.activeSpeech, speaking: false };
         this.emit();
       }
       this.scheduleHide(2600);
     } catch (err) {
-      const msg =
-        err instanceof Error
+      const isAbort = err instanceof DOMException && err.name === 'AbortError';
+      if (!isAbort) {
+        const msg = err instanceof Error
           ? err.message
           : 'Falha de conexão com o servidor do Chefão IA.';
-      this.lastError = msg;
-      this.emit();
-      this.scheduleHide(4000);
+        this.lastError = msg;
+        this.emit();
+        this.scheduleHide(3600);
+      }
     } finally {
+      window.clearTimeout(fetchTimeout);
+      if (this.abortController === controller) {
+        this.abortController = null;
+      }
+      if (this.activeGain === streamGainNode) {
+        this.activeGain = null;
+      }
       this.processing = false;
       if (!scheduledRetry && this.queue.length > 0) {
         this.retryTimer = window.setTimeout(() => {
           this.retryTimer = null;
           void this.drain();
-        }, 350);
+        }, 80);
       } else if (!scheduledRetry) {
         this.emit();
       }
@@ -351,8 +789,8 @@ class BossVoiceController {
   }
 
   /**
-   * Reprodução robusta que funciona em Chrome desktop, Android e iframe mesmo após fetch assíncrono:
-   * 1) Web Audio API (AudioContext já desbloqueado no toque)
+   * Reprodução robusta para replay de áudio desbloqueado (WAV/PCM):
+   * 1) Web Audio API com reforço grave
    * 2) Fallback Blob URL no HTMLAudioElement persistente
    */
   private async playAudioRobust(base64: string, mimeType: string): Promise<boolean> {
@@ -361,51 +799,65 @@ class BossVoiceController {
     let buf: ArrayBuffer;
     try {
       buf = base64ToArrayBuffer(base64);
+      if (buf.byteLength === 0) {
+        throw new Error('EMPTY_AUDIO');
+      }
     } catch {
       this.lastError = 'Áudio do Chefão inválido.';
       return false;
     }
 
-    // Tentativa 1: Web Audio API (imune a limites de data URI e mais confiável em mobile/iframe)
     try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (AudioCtx) {
-        if (!this.audioCtx) {
-          this.audioCtx = new AudioCtx();
+      const ctx = this.ensureAudioContext();
+      if (ctx) {
+        if (ctx.state === 'suspended') {
+          await withTimeout(ctx.resume(), 600, 'RESUME_TIMEOUT').catch(() => {});
         }
-        if (this.audioCtx.state === 'suspended') {
-          await this.audioCtx.resume().catch(() => {});
-        }
-        if (this.audioCtx.state === 'running') {
-          const decoded = await this.audioCtx.decodeAudioData(buf.slice(0));
+        if (ctx.state === 'running') {
+          const lowerMime = (mimeType || '').toLowerCase();
+          const decoded =
+            /audio\/(l16|pcm)/i.test(lowerMime)
+              ? decodePcmL16(ctx, buf, lowerMime)
+              : await withTimeout(
+                  ctx.decodeAudioData(buf.slice(0)),
+                  4500,
+                  'DECODE_TIMEOUT'
+                );
+
           await new Promise<void>((resolve) => {
-            if (!this.audioCtx) {
-              resolve();
-              return;
-            }
-            const src = this.audioCtx.createBufferSource();
+            const src = ctx.createBufferSource();
             src.buffer = decoded;
-            const gain = this.audioCtx.createGain();
-            gain.gain.setValueAtTime(this.volume, this.audioCtx.currentTime);
-            src.connect(gain);
-            gain.connect(this.audioCtx.destination);
+            const bass = ctx.createBiquadFilter();
+            bass.type = 'lowshelf';
+            bass.frequency.setValueAtTime(145, ctx.currentTime);
+            bass.gain.setValueAtTime(3.5, ctx.currentTime);
+            const gain = ctx.createGain();
+            gain.gain.setValueAtTime(this.volume, ctx.currentTime);
+            src.connect(bass);
+            bass.connect(gain);
+            gain.connect(ctx.destination);
             this.activeSource = src;
             this.activeGain = gain;
             this.audioBlocked = false;
+            this.pendingBlockedAudio = null;
 
             let settled = false;
             const done = () => {
               if (settled) return;
               settled = true;
+              window.clearTimeout(timer);
+              if (this.resolveActivePlayback === done) this.resolveActivePlayback = null;
               if (this.activeSource === src) this.activeSource = null;
               if (this.activeGain === gain) this.activeGain = null;
               resolve();
             };
+            const timer = window.setTimeout(
+              done,
+              Math.min(22000, Math.max(2000, Math.ceil(decoded.duration * 1000) + 1200))
+            );
+            this.resolveActivePlayback = done;
             src.onended = done;
             src.start(0);
-            window.setTimeout(done, Math.min(20000, Math.max(2000, Math.ceil(decoded.duration * 1000) + 1200)));
           });
           return true;
         }
@@ -414,21 +866,28 @@ class BossVoiceController {
       // Cai para fallback HTMLAudioElement com Blob URL
     }
 
-    // Tentativa 2: Blob URL em HTMLAudioElement persistente
     return new Promise<boolean>((resolve) => {
       try {
         const blob = new Blob([buf], { type: mimeType || 'audio/wav' });
         const url = URL.createObjectURL(blob);
         this.activeBlobUrl = url;
         const el = this.persistentAudioEl || new Audio();
+        el.setAttribute('playsinline', 'true');
         this.persistentAudioEl = el;
+        el.onended = null;
+        el.onerror = null;
         el.src = url;
         el.volume = this.volume;
 
         let settled = false;
+        let safetyTimer = 0;
         const done = (ok: boolean) => {
           if (settled) return;
           settled = true;
+          window.clearTimeout(safetyTimer);
+          if (this.resolveActivePlayback === cancelWait) this.resolveActivePlayback = null;
+          el.onended = null;
+          el.onerror = null;
           if (this.activeBlobUrl === url) {
             try {
               URL.revokeObjectURL(url);
@@ -439,6 +898,8 @@ class BossVoiceController {
           }
           resolve(ok);
         };
+        const cancelWait = () => done(true);
+        this.resolveActivePlayback = cancelWait;
 
         el.onended = () => done(true);
         el.onerror = () => {
@@ -446,55 +907,31 @@ class BossVoiceController {
           done(false);
         };
 
-        void el.play()
-          .then(() => {
-            this.audioBlocked = false;
-          })
-          .catch(() => {
-            this.audioBlocked = true;
-            this.lastError = 'Toque na tela para liberar a voz do Chefão.';
-            this.emit();
-            done(false);
-          });
+        const playPromise = el.play();
+        if (playPromise && typeof playPromise.then === 'function') {
+          playPromise
+            .then(() => {
+              this.audioBlocked = false;
+              this.elPrimed = true;
+              this.pendingBlockedAudio = null;
+            })
+            .catch((playErr: unknown) => {
+              const name = playErr instanceof Error ? playErr.name : '';
+              if (name === 'NotAllowedError') {
+                this.audioBlocked = true;
+                this.lastError = 'Toque na tela para liberar a voz do Chefão.';
+                this.emit();
+              } else {
+                this.lastError = 'Erro ao reproduzir áudio da voz do Chefão.';
+              }
+              done(false);
+            });
+        }
 
-        window.setTimeout(() => done(true), 18000);
+        safetyTimer = window.setTimeout(() => done(true), 22000);
       } catch {
         this.lastError = 'Erro ao iniciar reprodução de voz.';
         resolve(false);
-      }
-    });
-  }
-
-  /** Fallback instantâneo em PT-BR nativo caso a síntese Gemini TTS falhe/demore */
-  private speakBrowserFallback(text: string): Promise<void> {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => {
-      try {
-        window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(text.replace(/@/g, ''));
-        utter.lang = 'pt-BR';
-        utter.rate = 0.96;
-        utter.pitch = 0.72;
-        utter.volume = this.volume;
-        const ptVoice = window.speechSynthesis
-          .getVoices()
-          .find((v) => /pt[-_]br/i.test(v.lang));
-        if (ptVoice) utter.voice = ptVoice;
-
-        let settled = false;
-        const done = () => {
-          if (settled) return;
-          settled = true;
-          resolve();
-        };
-        utter.onend = done;
-        utter.onerror = done;
-        window.speechSynthesis.speak(utter);
-        window.setTimeout(done, 8000);
-      } catch {
-        resolve();
       }
     });
   }

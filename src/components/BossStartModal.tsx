@@ -34,16 +34,11 @@ interface BossStartModalProps {
 function BossEmblem({ bossId, accent }: { bossId: BossId; accent: string }) {
   if (bossId === 'glacius_rex') {
     return (
-      <svg viewBox="0 0 48 48" className="h-10 w-10 shrink-0" aria-hidden="true">
-        <path
-          d="M10 24L14 9L20 18L24 5L28 18L34 9L38 24V34C38 38.4 34.4 42 30 42H18C13.6 42 10 38.4 10 34V24Z"
-          fill="#0c4a6e"
-          stroke={accent}
-          strokeWidth="2.5"
-        />
-        <polygon points="16,27 22,30 16,33" fill="#bae6fd" />
-        <polygon points="32,27 26,30 32,33" fill="#bae6fd" />
-      </svg>
+      <img
+        src="/assets/gorilla_open.webp"
+        alt="Kong Furioso"
+        className="h-10 w-10 shrink-0 rounded-lg bg-slate-950/60 object-cover object-left"
+      />
     );
   }
   if (bossId === 'mecha_vortex') {

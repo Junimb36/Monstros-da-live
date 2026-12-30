@@ -40,17 +40,17 @@ export const BOSS_PRESETS: readonly BossPreset[] = [
     accent: '#ef4444',
     hpBarStart: '#dc2626',
     hpBarEnd: '#f97316',
-    persona: 'dragão ancião zoeiro, feroz e desafiador que cospe fogo',
+    persona: 'dragão de fogo ancião zoeiro, feroz e debochado; gelo só o refresca',
   },
   {
     id: 'glacius_rex',
-    name: 'GLACIUS REX',
-    title: 'Rei de Gelo',
+    name: 'KONG FURIOSO',
+    title: 'Colosso da Selva',
     defaultHp: 8000,
-    accent: '#38bdf8',
-    hpBarStart: '#0284c7',
-    hpBarEnd: '#38bdf8',
-    persona: 'rei de gelo arrogante e implacável',
+    accent: '#f97316',
+    hpBarStart: '#b91c1c',
+    hpBarEnd: '#f97316',
+    persona: 'gorila gigante alpha feroz, zoeiro e convencido que bate no peito e esmaga tudo com o punho',
   },
   {
     id: 'mecha_vortex',
@@ -78,6 +78,8 @@ export interface QueuedGift {
   preferredSkill?: RaidSkillKind;
 }
 
+export type RaidEnterStyle = 'run' | 'jump' | 'dive' | 'sparkle';
+
 export interface ActiveRaider {
   id: number;
   heroId: HeroId;
@@ -102,6 +104,9 @@ export interface ActiveRaider {
   heroRig: Hero;
   /** Custom visual helpers for hero-specific animations */
   jumpHeight: number;
+  enterStyle: RaidEnterStyle;
+  enterDuration: number;
+  enterRotation: number;
   whipActive: boolean;
   whipProgress: number;
   /** Slot horizontal (0, 1 ou 2) para até 3 campeões lutando juntos sem sobreposição */
@@ -149,6 +154,9 @@ export interface RaidBoss {
   speechText: string | null;
   speechUser: string | null;
   speechTimer: number;
+  counterTargetX?: number;
+  counterTargetY?: number;
+  counterDuration?: number;
 }
 
 export interface RaidProjectile {
@@ -205,6 +213,8 @@ export interface RaidVfx {
     | 'capoeira_arc'
     | 'punch_impact'
     | 'heal_aura'
+    | 'water_splash'
+    | 'sparkle_burst'
     | 'death_puff';
   x: number;
   y: number;
@@ -232,10 +242,9 @@ export interface FloatingDamage {
   isCrit?: boolean;
 }
 
-export interface DamageRankEntry {
+export interface RankEntry {
   displayName: string;
-  totalDamage: number;
-  giftsCount: number;
+  total: number;
 }
 
 export interface RaidSettings {
@@ -264,13 +273,17 @@ export interface LiveRaidContext {
   projectiles: RaidProjectile[];
   vfx: RaidVfx[];
   floatingTexts: FloatingDamage[];
-  damageBoard: Record<string, DamageRankEntry>;
+  coinsBoard: Record<string, RankEntry>;
+  likesBoard: Record<string, RankEntry>;
   likeRemainders: Record<string, number>;
   nextId: number;
   lastEliminationIdx: number;
   screenShakeTimer: number;
   screenShakeMag: number;
   defeatBanner: { finisher: string; bossName: string; timer: number } | null;
+  pendingBossVoiceEvents?: Array<{ username: string; message: string; priority: 'event' }>;
+  recentHeroIds: HeroId[];
+  lastEnterStyle?: RaidEnterStyle;
   showTop3: boolean;
   likesToDamage: boolean;
   likesPerPack: number;
@@ -286,7 +299,8 @@ export interface SavedBattleState {
   likeDamagePendingHeal: number;
   likeRegenTimer: number;
   defeatsCount: number;
-  damageBoard: Record<string, DamageRankEntry>;
+  coinsBoard: Record<string, RankEntry>;
+  likesBoard: Record<string, RankEntry>;
   likeRemainders: Record<string, number>;
   savedAt: number;
 }
@@ -412,19 +426,26 @@ export function loadSavedBattle(): SavedBattleState | null {
     const bossMaxHp = Math.max(1, Math.min(9_999_999, Math.round(Number(parsed.bossMaxHp) || 0)));
     const bossHp = Math.max(0, Math.min(bossMaxHp, Math.round(Number(parsed.bossHp) || 0)));
     if (bossMaxHp <= 0 || bossHp <= 0 || bossHp >= bossMaxHp) return null;
-    const damageBoard: Record<string, DamageRankEntry> = {};
-    if (parsed.damageBoard && typeof parsed.damageBoard === 'object') {
-      for (const [k, v] of Object.entries(parsed.damageBoard)) {
-        if (v && typeof v === 'object') {
-          const entry = v as Partial<DamageRankEntry>;
-          damageBoard[k] = {
-            displayName: typeof entry.displayName === 'string' ? entry.displayName.slice(0, 24) : k,
-            totalDamage: Math.max(0, Math.round(Number(entry.totalDamage) || 0)),
-            giftsCount: Math.max(0, Math.round(Number(entry.giftsCount) || 0)),
-          };
+    const parseBoard = (rawBoard: unknown): Record<string, RankEntry> => {
+      const out: Record<string, RankEntry> = {};
+      if (rawBoard && typeof rawBoard === 'object') {
+        for (const [k, v] of Object.entries(rawBoard)) {
+          if (v && typeof v === 'object') {
+            const entry = v as Partial<RankEntry>;
+            const total = Math.max(0, Math.round(Number(entry.total) || 0));
+            if (total > 0) {
+              out[k] = {
+                displayName: typeof entry.displayName === 'string' ? entry.displayName.slice(0, 24) : k,
+                total,
+              };
+            }
+          }
         }
       }
-    }
+      return out;
+    };
+    const coinsBoard = parseBoard(parsed.coinsBoard);
+    const likesBoard = parseBoard(parsed.likesBoard);
     const likeRemainders: Record<string, number> = {};
     if (parsed.likeRemainders && typeof parsed.likeRemainders === 'object') {
       for (const [k, v] of Object.entries(parsed.likeRemainders)) {
@@ -438,7 +459,8 @@ export function loadSavedBattle(): SavedBattleState | null {
       likeDamagePendingHeal: Math.max(0, Math.min(bossMaxHp, Math.round(Number(parsed.likeDamagePendingHeal) || 0))),
       likeRegenTimer: Math.max(0, Number(parsed.likeRegenTimer) || DEFAULT_LIKE_REGEN_SEC),
       defeatsCount: Math.max(0, Math.floor(Number(parsed.defeatsCount) || 0)),
-      damageBoard,
+      coinsBoard,
+      likesBoard,
       likeRemainders,
       savedAt: Number(parsed.savedAt) || Date.now(),
     };
@@ -470,7 +492,8 @@ export function saveBattleState(ctx: LiveRaidContext, force = false): void {
       likeDamagePendingHeal: Math.round(b.likeDamagePendingHeal),
       likeRegenTimer: b.likeRegenTimer,
       defeatsCount: b.defeatsCount,
-      damageBoard: ctx.damageBoard,
+      coinsBoard: ctx.coinsBoard,
+      likesBoard: ctx.likesBoard,
       likeRemainders: ctx.likeRemainders,
       savedAt: Date.now(),
     };
@@ -507,7 +530,8 @@ export function resumeSavedBattle(ctx: LiveRaidContext, saved: SavedBattleState)
       : 0;
   ctx.boss.defeatsCount = saved.defeatsCount;
   ctx.boss.x = ctx.boss.homeX;
-  ctx.damageBoard = { ...saved.damageBoard };
+  ctx.coinsBoard = { ...saved.coinsBoard };
+  ctx.likesBoard = { ...saved.likesBoard };
   ctx.likeRemainders = { ...saved.likeRemainders };
   ctx.raiders = [];
   ctx.queue = [];
@@ -592,7 +616,7 @@ export function createLiveRaidContext(width = 430, height = 760): LiveRaidContex
   const settings = loadRaidSettings();
   const preset = getBossPreset(settings.bossId);
   const baseY = Math.round(height * settings.baselineRatio);
-  const bossHomeX = Math.round(width * 0.78);
+  const bossHomeX = Math.round(width * 0.85);
   return {
     width,
     height,
@@ -634,13 +658,16 @@ export function createLiveRaidContext(width = 430, height = 760): LiveRaidContex
     projectiles: [],
     vfx: [],
     floatingTexts: [],
-    damageBoard: {},
+    coinsBoard: {},
+    likesBoard: {},
     likeRemainders: {},
     nextId: 1,
     lastEliminationIdx: -1,
     screenShakeTimer: 0,
     screenShakeMag: 0,
     defeatBanner: null,
+    pendingBossVoiceEvents: [],
+    recentHeroIds: [],
     showTop3: settings.showTop3,
     likesToDamage: settings.likesToDamage,
     likesPerPack: settings.likesPerPack,
@@ -654,7 +681,7 @@ export function syncRaidDimensions(ctx: LiveRaidContext, width: number, height: 
   ctx.width = Math.max(240, width);
   ctx.height = Math.max(320, height);
   const baseY = ctx.height * ctx.baselineRatio;
-  ctx.boss.homeX = ctx.width * 0.77;
+  ctx.boss.homeX = ctx.width * 0.85;
   ctx.boss.y = baseY;
   if (ctx.boss.animState === 'idle' || ctx.boss.animState === 'taunt' || ctx.boss.animState === 'defeated') {
     ctx.boss.x = ctx.boss.homeX;
@@ -734,14 +761,21 @@ export function setBaselineRatio(ctx: LiveRaidContext, ratio: number): void {
   saveRaidSettings(ctx);
 }
 
-export function resetDamageBoard(ctx: LiveRaidContext): void {
-  ctx.damageBoard = {};
+export function resetRankings(ctx: LiveRaidContext): void {
+  ctx.coinsBoard = {};
+  ctx.likesBoard = {};
   saveBattleState(ctx);
 }
 
-export function getTopDamagers(ctx: LiveRaidContext, limit = 3): DamageRankEntry[] {
-  return Object.values(ctx.damageBoard)
-    .sort((a, b) => b.totalDamage - a.totalDamage)
+export function getTopCoins(ctx: LiveRaidContext, limit = 3): RankEntry[] {
+  return Object.values(ctx.coinsBoard)
+    .sort((a, b) => b.total - a.total)
+    .slice(0, limit);
+}
+
+export function getTopLikes(ctx: LiveRaidContext, limit = 3): RankEntry[] {
+  return Object.values(ctx.likesBoard)
+    .sort((a, b) => b.total - a.total)
     .slice(0, limit);
 }
 
@@ -914,6 +948,13 @@ export function enqueueGiftRaid(
   const safeCoins = Math.max(1, Math.round(Number(coins) || 1));
   const cleanUser = (username || 'Espectador').replace(/\s+/g, ' ').trim().slice(0, 22) || 'Espectador';
   const source = opts?.source || 'gift';
+  if (source === 'gift') {
+    const key = cleanUser.toLowerCase();
+    const prev = ctx.coinsBoard[key] || { displayName: cleanUser, total: 0 };
+    prev.displayName = cleanUser;
+    prev.total += safeCoins;
+    ctx.coinsBoard[key] = prev;
+  }
   if (ctx.queue.length >= MAX_QUEUE_LENGTH) {
     const tail = ctx.queue[ctx.queue.length - 1];
     if (tail && tail.source === source && tail.username.toLowerCase() === cleanUser.toLowerCase()) {
@@ -934,10 +975,16 @@ export function enqueueGiftRaid(
 }
 
 export function registerRaidLike(ctx: LiveRaidContext, username: string, count = 1): void {
-  if (!ctx.likesToDamage) return;
   const cleanUser = (username || 'Espectador').replace(/\s+/g, ' ').trim().slice(0, 22) || 'Espectador';
   const key = cleanUser.toLowerCase();
   const safeCount = Math.max(1, Math.min(500, Math.floor(count || 1)));
+  // Sempre contabiliza no ranking de likes
+  const prevRank = ctx.likesBoard[key] || { displayName: cleanUser, total: 0 };
+  prevRank.displayName = cleanUser;
+  prevRank.total += safeCount;
+  ctx.likesBoard[key] = prevRank;
+
+  if (!ctx.likesToDamage) return;
   const threshold = Math.max(1, ctx.likesPerPack);
   const dmgPerPack = Math.max(1, ctx.likePackDamage);
   const prev = ctx.likeRemainders[key] || 0;
@@ -975,15 +1022,6 @@ function addDamageText(
   });
 }
 
-function recordDamage(ctx: LiveRaidContext, username: string, dmg: number, countGift: boolean): void {
-  const key = username.toLowerCase();
-  const prev = ctx.damageBoard[key] || { displayName: username, totalDamage: 0, giftsCount: 0 };
-  prev.displayName = username;
-  prev.totalDamage += dmg;
-  if (countGift) prev.giftsCount += 1;
-  ctx.damageBoard[key] = prev;
-}
-
 function applyDamageToBoss(
   ctx: LiveRaidContext,
   dmg: number,
@@ -993,7 +1031,6 @@ function applyDamageToBoss(
   const boss = ctx.boss;
   const safeDmg = Math.max(1, Math.round(dmg));
   raider.dealtDamage += safeDmg;
-  recordDamage(ctx, raider.username, safeDmg, step === raider.plan[0]);
 
   if (boss.hp > 0) {
     const actualLoss = Math.min(boss.hp, safeDmg);
@@ -1048,6 +1085,12 @@ function applyDamageToBoss(
     ctx.screenShakeTimer = 0.48;
     ctx.screenShakeMag = 11;
     SoundEngine.upgrade();
+    ctx.pendingBossVoiceEvents = ctx.pendingBossVoiceEvents || [];
+    ctx.pendingBossVoiceEvents.push({
+      username: raider.username,
+      message: `Me derrotou com um golpe final épico!`,
+      priority: 'event',
+    });
     saveBattleState(ctx, true);
     return;
   }
@@ -1064,9 +1107,20 @@ const RANDOM_3D_HERO_IDS: readonly HeroId[] = [
   'wilhinha',
 ];
 
-function pickRandom3DHeroTemplate(): HeroTemplate {
+function pickRandom3DHeroTemplate(ctx: LiveRaidContext): HeroTemplate {
   const ready = RANDOM_3D_HERO_IDS.filter((id) => isHero3DLoaded(id));
-  const pool = ready.length > 0 ? ready : RANDOM_3D_HERO_IDS;
+  const basePool = ready.length > 0 ? ready : RANDOM_3D_HERO_IDS;
+  // Evita repetir os 2 últimos personagens sorteados (nunca vem 2 ou 3 iguais em sequência!)
+  const blocked = new Set<HeroId>(ctx.recentHeroIds.slice(-2));
+  const noRecent = basePool.filter((id) => !blocked.has(id));
+  const onScreen = new Set<HeroId>(ctx.raiders.map((r) => r.heroId));
+  const uniqueOnScreen = noRecent.filter((id) => !onScreen.has(id));
+  const pool =
+    uniqueOnScreen.length > 0
+      ? uniqueOnScreen
+      : noRecent.length > 0
+        ? noRecent
+        : basePool;
   const pickedId = pool[Math.floor(Math.random() * pool.length)];
   return getHeroTemplate(pickedId);
 }
@@ -1074,7 +1128,8 @@ function pickRandom3DHeroTemplate(): HeroTemplate {
 function spawnRaiderFromGift(ctx: LiveRaidContext, gift: QueuedGift): void {
   const tpl = gift.preferredHeroId
     ? getHeroTemplate(gift.preferredHeroId)
-    : pickRandom3DHeroTemplate();
+    : pickRandom3DHeroTemplate(ctx);
+  ctx.recentHeroIds = [...ctx.recentHeroIds.slice(-3), tpl.id];
   const baseY = ctx.height * ctx.baselineRatio;
   const usedSlots = new Set(ctx.raiders.map((r) => r.laneSlot));
   const laneSlot = [0, 1, 2].find((s) => !usedSlots.has(s)) ?? 0;
@@ -1082,9 +1137,54 @@ function spawnRaiderFromGift(ctx: LiveRaidContext, gift: QueuedGift): void {
   const homeX = ctx.width * laneRatios[laneSlot];
   const fastMode = ctx.queue.length >= 4;
   const { plan, isBigCrit } = buildExactCoinAttackPlan(tpl, gift.coins, gift.preferredSkill, fastMode);
-  const rig = createHeroRigProxy(tpl, -68, baseY);
-  rig.isMoving = true;
+  const enterStyles: RaidEnterStyle[] = ['run', 'jump', 'dive', 'sparkle'];
+  const styleCandidates = enterStyles.filter((s) => s !== ctx.lastEnterStyle);
+  const enterStyle = styleCandidates[Math.floor(Math.random() * styleCandidates.length)];
+  ctx.lastEnterStyle = enterStyle;
+
+  const enterDuration =
+    enterStyle === 'sparkle'
+      ? fastMode
+        ? 0.62
+        : 0.85
+      : enterStyle === 'dive'
+        ? fastMode
+          ? 0.72
+          : 0.96
+        : enterStyle === 'jump'
+          ? fastMode
+            ? 0.76
+            : 1.02
+          : fastMode
+            ? 0.78
+            : 1.08;
+
+  const startX = enterStyle === 'sparkle' ? homeX : enterStyle === 'dive' ? -84 : -68;
+  const startJump = enterStyle === 'dive' ? 148 : 0;
+  const rig = createHeroRigProxy(tpl, startX, baseY);
+  rig.isMoving = enterStyle === 'run';
   rig.facingSign = 1;
+  rig.jumpArc = startJump;
+
+  if (enterStyle === 'dive') {
+    if (tpl.id === 'mih') {
+      rig.mihAnimOverride = 'mergulhar';
+      rig.mihAnimOverrideTimer = enterDuration;
+    } else if (tpl.id === 'thiago') {
+      rig.claudimAerialKick = true;
+    }
+  } else if (enterStyle === 'sparkle') {
+    ctx.vfx.push({
+      id: ctx.nextId++,
+      kind: 'sparkle_burst',
+      x: homeX,
+      y: baseY - 48,
+      color: '#fde047',
+      life: 0.78,
+      maxLife: 0.78,
+      radius: 74,
+    });
+  }
 
   ctx.raiders.push({
     id: ctx.nextId++,
@@ -1096,18 +1196,21 @@ function spawnRaiderFromGift(ctx: LiveRaidContext, gift: QueuedGift): void {
     totalCoins: gift.coins,
     dealtDamage: 0,
     isBigCrit,
-    x: -68,
+    x: startX,
     y: baseY,
     homeX,
     facingSign: 1,
     phase: 'enter',
-    phaseTimer: fastMode ? 0.78 : 1.08,
-    alpha: 1,
+    phaseTimer: enterDuration,
+    alpha: enterStyle === 'sparkle' ? 0.15 : 1,
     hitFlash: 0,
     plan,
     stepIndex: 0,
     heroRig: rig,
-    jumpHeight: 0,
+    jumpHeight: startJump,
+    enterStyle,
+    enterDuration,
+    enterRotation: enterStyle === 'dive' ? 0.52 : 0,
     whipActive: false,
     whipProgress: 0,
     laneSlot,
@@ -1170,22 +1273,24 @@ function triggerHeroSkillVisuals(ctx: LiveRaidContext, raider: ActiveRaider, ste
       });
       SoundEngine.arrow();
     } else if (hid === 'wilhinha') {
+      rig.wilhinhaShotTimer = 0.34;
       ctx.projectiles.push({
         id: ctx.nextId++,
         kind: 'water_blob',
-        x: rx + 22,
-        y: ry - 50,
-        startX: rx + 22,
-        startY: ry - 50,
+        x: rx + 28,
+        y: ry - 52,
+        startX: rx + 28,
+        startY: ry - 52,
         targetX: bx - 10,
-        targetY: by - 56,
+        targetY: by - 58,
         elapsed: 0,
-        duration: Math.max(0.16, step.duration * 0.55),
-        arcHeight: 28,
-        color: '#4ade80',
-        size: 11,
+        duration: Math.max(0.18, step.duration * 0.48),
+        arcHeight: 10,
+        color: '#22d3ee',
+        size: 13,
         rotation: 0,
       });
+      SoundEngine.arrow();
     } else if (hid === 'clesia') {
       rig.staffGestureTimer = 0.25;
       ctx.projectiles.push({
@@ -1222,6 +1327,9 @@ function triggerHeroSkillVisuals(ctx: LiveRaidContext, raider: ActiveRaider, ste
   // HABILIDADES ESPECIAIS E ULTIMATES POR CAMPEÃO
   if (hid === 'mih') {
     if (k === 'skill1') {
+      // Arremesso de beisebol da Granada Criogênica 3D real!
+      rig.mihAnimOverride = 'arremesso_beisebol';
+      rig.mihAnimOverrideTimer = step.duration;
       SoundEngine.cryoGrenadeThrow();
       ctx.projectiles.push({
         id: ctx.nextId++,
@@ -1231,12 +1339,12 @@ function triggerHeroSkillVisuals(ctx: LiveRaidContext, raider: ActiveRaider, ste
         startX: rx + 18,
         startY: ry - 56,
         targetX: bx,
-        targetY: by - 36,
+        targetY: by - 46,
         elapsed: 0,
-        duration: step.duration * 0.45,
-        arcHeight: 92,
+        duration: step.duration * 0.52,
+        arcHeight: 104,
         color: '#38bdf8',
-        size: 12,
+        size: 15,
         rotation: 0,
       });
     } else if (k === 'skill2') {
@@ -1261,7 +1369,9 @@ function triggerHeroSkillVisuals(ctx: LiveRaidContext, raider: ActiveRaider, ste
       boss.stateTimer = step.duration * 0.55;
       SoundEngine.whipCrack();
     } else {
-      // Código Zero: Viatura
+      // Código Zero: Viatura com mergulho tático!
+      rig.mihAnimOverride = 'mergulhar';
+      rig.mihAnimOverrideTimer = step.duration * 0.85;
       ctx.vfx.push({
         id: ctx.nextId++,
         kind: 'viatura',
@@ -1279,6 +1389,7 @@ function triggerHeroSkillVisuals(ctx: LiveRaidContext, raider: ActiveRaider, ste
   }
 
   if (hid === 'helena') {
+    rig.channelType = k === 'skill2' ? 'stun' : 'rain';
     if (k === 'skill1') {
       for (let i = 0; i < 4; i++) {
         ctx.projectiles.push({
@@ -1386,9 +1497,9 @@ function triggerHeroSkillVisuals(ctx: LiveRaidContext, raider: ActiveRaider, ste
         x: bx - 10,
         y: by - 12,
         color: '#fde047',
-        life: step.duration * 0.85,
-        maxLife: step.duration * 0.85,
-        radius: 128,
+        life: Math.max(1.35, step.duration * 1.15),
+        maxLife: Math.max(1.35, step.duration * 1.15),
+        radius: 152,
       });
       SoundEngine.ultimate();
     }
@@ -1397,6 +1508,15 @@ function triggerHeroSkillVisuals(ctx: LiveRaidContext, raider: ActiveRaider, ste
 
   if (hid === 'bruna') {
     if (k === 'skill1') {
+      rig.brunaThrowState = {
+        elapsed: 0,
+        windupDur: Math.max(0.28, step.duration * 0.48),
+        released: false,
+        targetEnemyId: null,
+        fallbackX: bx - 8,
+        fallbackY: by - 64,
+        s1Lvl: 3,
+      };
       ctx.projectiles.push({
         id: ctx.nextId++,
         kind: 'dagger',
@@ -1532,6 +1652,17 @@ function triggerHeroSkillVisuals(ctx: LiveRaidContext, raider: ActiveRaider, ste
 
   if (hid === 'platini') {
     if (k === 'skill1') {
+      // Saque Rápido: troca do rifle para a pistola e dispara 6 tiros mágicos rápidos!
+      rig.platiniPose = 'pistol_aim';
+      rig.platiniRapidState = {
+        phase: 'firing',
+        shotsRemaining: 6,
+        shotTimer: step.duration,
+        targetEnemyId: null,
+        dmgPerShot: 0,
+        s1Lvl: 3,
+      };
+      rig.platiniRecoilTimer = 0.25;
       for (let i = 0; i < 6; i++) {
         ctx.projectiles.push({
           id: ctx.nextId++,
@@ -1541,78 +1672,102 @@ function triggerHeroSkillVisuals(ctx: LiveRaidContext, raider: ActiveRaider, ste
           startX: rx + 26,
           startY: ry - 54,
           targetX: bx - 10,
-          targetY: by - 64 + (Math.random() - 0.5) * 32,
-          elapsed: -i * 0.06,
+          targetY: by - 64 + (Math.random() - 0.5) * 38,
+          elapsed: -i * 0.08,
           duration: 0.22,
           arcHeight: 0,
           color: '#34d399',
-          size: 10,
+          size: 12,
           rotation: 0,
         });
       }
-      SoundEngine.arrow();
+      SoundEngine.pistolShot();
     } else if (k === 'skill2') {
+      // Cruza os braços e invoca o Drone Laser Amarelo oficial (drone_s2.png)!
+      const castDur = Math.min(0.95, step.duration * 0.55);
+      rig.platiniCastState = {
+        which: 1,
+        timer: castDur,
+        maxTimer: castDur,
+      };
       ctx.vfx.push({
         id: ctx.nextId++,
         kind: 'drone_yellow',
-        x: rx + 50,
-        y: ry - 145,
-        targetX: bx,
-        targetY: by - 64,
+        x: rx + 64,
+        y: Math.max(92, ry - 155),
+        targetX: bx - 22,
+        targetY: by - 88,
         color: '#facc15',
-        life: step.duration,
-        maxLife: step.duration,
-        radius: 30,
+        life: Math.max(2.2, step.duration * 1.45),
+        maxLife: Math.max(2.2, step.duration * 1.45),
+        radius: 38,
       });
+      SoundEngine.upgrade();
     } else {
+      // Cruza os braços e invoca o grande Drone Azul de Assalto oficial (drone_ult.png)!
+      const castDur = Math.min(1.05, step.duration * 0.5);
+      rig.platiniCastState = {
+        which: 2,
+        timer: castDur,
+        maxTimer: castDur,
+      };
       ctx.vfx.push({
         id: ctx.nextId++,
         kind: 'drone_blue',
-        x: rx + 36,
-        y: ry - 165,
-        targetX: bx,
-        targetY: by - 64,
+        x: -70,
+        y: Math.max(88, ry - 178),
+        targetX: bx - 26,
+        targetY: by - 94,
         color: '#38bdf8',
-        life: step.duration,
-        maxLife: step.duration,
-        radius: 44,
+        life: Math.max(2.8, step.duration * 1.55),
+        maxLife: Math.max(2.8, step.duration * 1.55),
+        radius: 62,
       });
+      SoundEngine.ultimate();
     }
     return;
   }
 
   if (hid === 'wilhinha') {
     if (k === 'skill1') {
+      // Pose de arremessador de beisebol lançando a Bexiga d'Água Venenosa!
+      rig.wilhinhaCastTimer = Math.max(0.95, step.duration * 0.72);
       ctx.projectiles.push({
         id: ctx.nextId++,
         kind: 'water_balloon',
         x: rx + 24,
-        y: ry - 52,
+        y: ry - 58,
         startX: rx + 24,
-        startY: ry - 52,
-        targetX: bx,
-        targetY: by - 30,
+        startY: ry - 58,
+        targetX: bx - 12,
+        targetY: by - 64,
         elapsed: 0,
-        duration: step.duration * 0.44,
-        arcHeight: 96,
-        color: '#84cc16',
-        size: 16,
+        duration: step.duration * 0.56,
+        arcHeight: 118,
+        color: '#22d3ee',
+        size: 19,
         rotation: 0,
       });
+      SoundEngine.cryoGrenadeThrow();
     } else if (k === 'skill2') {
+      // Jato Corrosivo direto da pistola de água 3D!
+      rig.wilhinhaShotTimer = step.duration;
       ctx.vfx.push({
         id: ctx.nextId++,
         kind: 'acid_jet',
-        x: rx + 30,
+        x: rx + 34,
         y: ry - 54,
         targetX: bx - 10,
-        targetY: by - 58,
+        targetY: by - 66,
         color: '#84cc16',
-        life: step.duration * 0.85,
-        maxLife: step.duration * 0.85,
+        life: step.duration * 0.88,
+        maxLife: step.duration * 0.88,
         radius: 26,
       });
+      SoundEngine.whipCrack();
     } else {
+      // Dilúvio Tóxico: onda gigante varrendo o chefão!
+      rig.wilhinhaShotTimer = step.duration * 0.7;
       ctx.vfx.push({
         id: ctx.nextId++,
         kind: 'tidal_wave',
@@ -1620,10 +1775,11 @@ function triggerHeroSkillVisuals(ctx: LiveRaidContext, raider: ActiveRaider, ste
         y: by,
         targetX: bx + 20,
         color: '#22c55e',
-        life: step.duration * 0.9,
-        maxLife: step.duration * 0.9,
-        radius: 90,
+        life: step.duration * 0.92,
+        maxLife: step.duration * 0.92,
+        radius: 96,
       });
+      SoundEngine.ultimate();
     }
   }
 }
@@ -1634,16 +1790,26 @@ function triggerImpactSideEffects(ctx: LiveRaidContext, raider: ActiveRaider, st
   const by = boss.y;
 
   if (raider.heroId === 'mih' && step.kind === 'skill1') {
-    boss.freezeTimer = Math.max(boss.freezeTimer, 1.4);
+    const wasChilled = boss.freezeTimer > 0.05;
+    boss.freezeTimer = Math.max(boss.freezeTimer, 1.6);
+    if (!wasChilled) {
+      ctx.pendingBossVoiceEvents = ctx.pendingBossVoiceEvents || [];
+      ctx.pendingBossVoiceEvents.push({
+        username: raider.username,
+        message: 'A Mih tentou te congelar com gelo, mas você é um dragão de fogo!',
+        priority: 'event',
+      });
+    }
+    SoundEngine.cryoExplosion();
     ctx.vfx.push({
       id: ctx.nextId++,
       kind: 'ice_burst',
       x: bx,
-      y: by - 58,
-      color: '#38bdf8',
+      y: by - 38,
+      color: '#e0f2fe',
       life: 0.55,
       maxLife: 0.55,
-      radius: 86,
+      radius: 82,
     });
   } else if (raider.heroId === 'mih' && step.kind === 'skill2') {
     boss.animState = 'knockback';
@@ -1660,11 +1826,20 @@ function triggerImpactSideEffects(ctx: LiveRaidContext, raider: ActiveRaider, st
       radius: 78,
     });
   } else if (raider.heroId === 'mih' && step.kind === 'ult') {
+    const wasChilled = boss.freezeTimer > 0.05;
     boss.animState = 'knockback';
     boss.stateTimer = 0.65;
-    boss.freezeTimer = Math.max(boss.freezeTimer, 1.2);
+    boss.freezeTimer = Math.max(boss.freezeTimer, 1.3);
+    if (!wasChilled) {
+      ctx.pendingBossVoiceEvents = ctx.pendingBossVoiceEvents || [];
+      ctx.pendingBossVoiceEvents.push({
+        username: raider.username,
+        message: 'Jogaram uma viatura e um gelinho em você, mas você é um dragão de fogo!',
+        priority: 'event',
+      });
+    }
   } else if (raider.heroId === 'helena' && step.kind === 'skill2') {
-    boss.stunTimer = Math.max(boss.stunTimer, 1.8);
+    // Sem stun no dragão — só o impacto elétrico dourado!
     ctx.vfx.push({
       id: ctx.nextId++,
       kind: 'ring',
@@ -1676,28 +1851,52 @@ function triggerImpactSideEffects(ctx: LiveRaidContext, raider: ActiveRaider, st
       radius: 85,
     });
   } else if (raider.heroId === 'clesia' && step.kind === 'ult') {
+    const wasChilled = boss.freezeTimer > 0.05;
     boss.freezeTimer = Math.max(boss.freezeTimer, 1.8);
+    if (!wasChilled) {
+      ctx.pendingBossVoiceEvents = ctx.pendingBossVoiceEvents || [];
+      ctx.pendingBossVoiceEvents.push({
+        username: raider.username,
+        message: 'Jogaram gelo em você, mas gelo não funciona em um dragão de fogo!',
+        priority: 'event',
+      });
+    }
+    SoundEngine.cryoExplosion();
     ctx.vfx.push({
       id: ctx.nextId++,
       kind: 'ice_burst',
       x: bx,
-      y: by - 58,
-      color: '#7dd3fc',
-      life: 0.6,
-      maxLife: 0.6,
-      radius: 95,
+      y: by - 38,
+      color: '#e0f2fe',
+      life: 0.55,
+      maxLife: 0.55,
+      radius: 88,
     });
   } else if (raider.heroId === 'wilhinha' && step.kind !== 'basic') {
-    boss.poisonTimer = Math.max(boss.poisonTimer, 2.4);
+    boss.poisonTimer = Math.max(boss.poisonTimer, 2.6);
+    if (step.kind === 'skill1') {
+      // Explosão realista de bexiga d'água!
+      ctx.vfx.push({
+        id: ctx.nextId++,
+        kind: 'water_splash',
+        x: bx - 12,
+        y: by - 64,
+        color: '#22d3ee',
+        life: 0.58,
+        maxLife: 0.58,
+        radius: 82,
+      });
+      SoundEngine.cryoExplosion();
+    }
     ctx.vfx.push({
       id: ctx.nextId++,
       kind: 'poison_puddle',
       x: bx,
       y: by,
       color: '#84cc16',
-      life: 1.8,
-      maxLife: 1.8,
-      radius: 76,
+      life: 2.2,
+      maxLife: 2.2,
+      radius: 84,
     });
   } else if (step.kind === 'ult') {
     ctx.vfx.push({
@@ -1847,6 +2046,26 @@ export function updateLiveRaid(ctx: LiveRaidContext, rawDt: number): void {
     rig.fortressTimer = Math.max(0, (rig.fortressTimer || 0) - dt);
     rig.mihAnimOverrideTimer = Math.max(0, (rig.mihAnimOverrideTimer || 0) - dt);
     if (rig.mihAnimOverrideTimer <= 0) rig.mihAnimOverride = null;
+    rig.wilhinhaCastTimer = Math.max(0, (rig.wilhinhaCastTimer || 0) - dt);
+    rig.wilhinhaShotTimer = Math.max(0, (rig.wilhinhaShotTimer || 0) - dt);
+    rig.platiniRecoilTimer = Math.max(0, (rig.platiniRecoilTimer || 0) - dt);
+    if (rig.platiniCastState) {
+      rig.platiniCastState.timer = Math.max(0, rig.platiniCastState.timer - dt);
+      if (rig.platiniCastState.timer <= 0) rig.platiniCastState = null;
+    }
+    if (rig.platiniRapidState) {
+      rig.platiniRapidState.shotTimer = Math.max(0, rig.platiniRapidState.shotTimer - dt);
+      if (rig.platiniRapidState.shotTimer <= 0) {
+        rig.platiniRapidState = null;
+        rig.platiniPose = 'rifle_guard';
+      }
+    }
+    if (rig.brunaThrowState) {
+      rig.brunaThrowState.elapsed += dt;
+      if (rig.brunaThrowState.elapsed >= rig.brunaThrowState.windupDur * 1.45) {
+        rig.brunaThrowState = null;
+      }
+    }
     if (rig.mihActionState) {
       rig.mihActionState.timer = Math.max(0, rig.mihActionState.timer - dt);
       if (rig.mihActionState.timer <= 0) rig.mihActionState = null;
@@ -1854,13 +2073,72 @@ export function updateLiveRaid(ctx: LiveRaidContext, rawDt: number): void {
 
     if (r.phase === 'enter') {
       r.phaseTimer -= dt;
-      r.x += (r.homeX - r.x) * Math.min(1, dt * 4.2);
+      const dur = Math.max(0.08, r.enterDuration);
+      const prog = Math.max(0, Math.min(1, 1 - r.phaseTimer / dur));
+      const easeOut = 1 - Math.pow(1 - prog, 2.4);
+
+      if (r.enterStyle === 'jump') {
+        r.x = -68 + (r.homeX + 68) * easeOut;
+        r.jumpHeight = Math.sin(prog * Math.PI) * 118;
+        r.enterRotation = Math.sin(prog * Math.PI * 2) * 0.16;
+        rig.jumpArc = r.jumpHeight;
+        rig.isMoving = false;
+      } else if (r.enterStyle === 'dive') {
+        r.x = -84 + (r.homeX + 84) * Math.pow(prog, 0.85);
+        r.jumpHeight = (1 - Math.pow(prog, 1.35)) * 148;
+        r.enterRotation = (1 - Math.pow(prog, 1.7)) * 0.54;
+        rig.jumpArc = r.jumpHeight;
+        rig.isMoving = false;
+      } else if (r.enterStyle === 'sparkle') {
+        r.x = r.homeX;
+        r.jumpHeight = (1 - easeOut) * 28;
+        r.alpha = Math.min(1, 0.15 + easeOut * 1.1);
+        r.enterRotation = (1 - easeOut) * -0.18;
+        rig.jumpArc = 0;
+        rig.isMoving = false;
+      } else {
+        r.x += (r.homeX - r.x) * Math.min(1, dt * 4.2);
+        r.jumpHeight = 0;
+        r.enterRotation = 0;
+        rig.jumpArc = 0;
+        rig.isMoving = Math.abs(r.homeX - r.x) > 6;
+      }
+
       rig.x = r.x;
-      rig.isMoving = Math.abs(r.homeX - r.x) > 6;
       if (r.phaseTimer <= 0) {
         r.x = r.homeX;
+        r.jumpHeight = 0;
+        r.enterRotation = 0;
+        r.alpha = 1;
         rig.x = r.x;
+        rig.jumpArc = 0;
         rig.isMoving = false;
+        if (r.enterStyle === 'dive') {
+          rig.mihAnimOverride = null;
+          rig.mihAnimOverrideTimer = 0;
+          rig.claudimAerialKick = false;
+          ctx.vfx.push({
+            id: ctx.nextId++,
+            kind: 'punch_impact',
+            x: r.homeX,
+            y: r.y - 6,
+            color: '#e0f2fe',
+            life: 0.42,
+            maxLife: 0.42,
+            radius: 46,
+          });
+        } else if (r.enterStyle === 'jump') {
+          ctx.vfx.push({
+            id: ctx.nextId++,
+            kind: 'ring',
+            x: r.homeX,
+            y: r.y - 4,
+            color: '#fef08a',
+            life: 0.36,
+            maxLife: 0.36,
+            radius: 44,
+          });
+        }
         r.phase = 'attack';
       }
     } else if (r.phase === 'attack') {
@@ -1986,17 +2264,22 @@ export function updateLiveRaid(ctx: LiveRaidContext, rawDt: number): void {
           rig.jumpArc = 0;
           rig.claudimCombo = false;
           rig.claudimAerialKick = false;
+          rig.channelType = null;
           r.stepIndex += 1;
           if (r.stepIndex >= r.plan.length) {
             r.phase = 'counter_wait';
-            r.phaseTimer = boss.animState === 'defeated' ? 0.95 : 0.72;
+            r.phaseTimer = boss.animState === 'defeated' ? 0.95 : 0.76;
             if (boss.animState !== 'defeated') {
-              const elimOrder: BossEliminationKind[] = ['claw_slash', 'meteor_slam', 'eye_beam'];
+              // O dragão usa a garra dianteira com frequência para atacar os heróis!
+              const elimOrder: BossEliminationKind[] = ['claw_slash', 'eye_beam', 'claw_slash', 'meteor_slam'];
               ctx.lastEliminationIdx = (ctx.lastEliminationIdx + 1) % elimOrder.length;
               const elim = elimOrder[ctx.lastEliminationIdx];
               boss.activeElimination = elim;
               boss.animState = 'counter_attack';
-              boss.stateTimer = 0.68;
+              boss.stateTimer = elim === 'claw_slash' ? 0.78 : 0.68;
+              boss.counterTargetX = r.x + 12;
+              boss.counterTargetY = r.y - 48;
+              boss.counterDuration = boss.stateTimer;
               if (elim === 'claw_slash') {
                 ctx.vfx.push({
                   id: ctx.nextId++,
@@ -2004,10 +2287,12 @@ export function updateLiveRaid(ctx: LiveRaidContext, rawDt: number): void {
                   x: r.x + 8,
                   y: r.y - 46,
                   color: '#ef4444',
-                  life: 0.54,
-                  maxLife: 0.54,
-                  radius: 74,
+                  life: 0.62,
+                  maxLife: 0.62,
+                  radius: 86,
                 });
+                ctx.screenShakeTimer = Math.max(ctx.screenShakeTimer, 0.28);
+                ctx.screenShakeMag = Math.max(ctx.screenShakeMag, 8.5);
                 SoundEngine.heavyKick();
               } else if (elim === 'meteor_slam') {
                 ctx.vfx.push({

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Camera, CameraOff, Maximize2, Minimize2, Settings, Square, ZoomIn, ZoomOut } from 'lucide-react';
+import { Camera, CameraOff, Coins, Heart, Maximize2, Minimize2, Settings, Square, ZoomIn, ZoomOut } from 'lucide-react';
 import { BossStartModal } from './components/BossStartModal';
 import { LiveBridgeStatus, LiveRaidDrawer } from './components/LiveRaidDrawer';
 import { bossVoice } from './game/bossVoice';
@@ -11,10 +11,11 @@ import {
   createLiveRaidContext,
   enqueueGiftRaid,
   getBossPreset,
-  getTopDamagers,
+  getTopCoins,
+  getTopLikes,
   loadSavedBattle,
   registerRaidLike,
-  resetDamageBoard,
+  resetRankings,
   resumeSavedBattle,
   saveBattleState,
   saveRaidSettings,
@@ -93,12 +94,30 @@ export default function App() {
   const [bossVoiceError, setBossVoiceError] = useState<string | null>(null);
   const [bossVoiceAudioBlocked, setBossVoiceAudioBlocked] = useState(false);
   const [bossVoiceLastReply, setBossVoiceLastReply] = useState<string | null>(null);
+  const [lastChatText, setLastChatText] = useState<string | null>(null);
+  const lastChatActivityAtRef = useRef(Date.now());
+  const idleTauntIndexRef = useRef(0);
+  const lastEventVoiceAtRef = useRef(0);
   const [cameraErrorKind, setCameraErrorKind] = useState<'denied' | 'busy' | 'missing' | 'other' | null>(null);
 
   const unlockAudio = () => {
     SoundEngine.unlock();
     bossVoice.unlock();
   };
+
+  // Garante desbloqueio da voz do Chefão já no primeiro toque/tecla em qualquer lugar da tela
+  useEffect(() => {
+    const onFirstGesture = () => {
+      SoundEngine.unlock();
+      bossVoice.unlock();
+    };
+    window.addEventListener('pointerdown', onFirstGesture, { passive: true });
+    window.addEventListener('keydown', onFirstGesture, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', onFirstGesture);
+      window.removeEventListener('keydown', onFirstGesture);
+    };
+  }, []);
 
   // Ponte TikTok Live
   const [liveStatus, setLiveStatus] = useState<LiveBridgeStatus>({
@@ -278,15 +297,8 @@ export default function App() {
     }
   };
 
-  // Pré-carrega os campeões 3D de forma escalonada (após a tela abrir suave) e religa a câmera se já permitida
+  // Religa a câmera automaticamente se já permitida (o carregamento 3D só inicia ao entrar na batalha!)
   useEffect(() => {
-    const preloadTimer = window.setTimeout(() => {
-      try {
-        preloadAllBuiltinHero3D();
-      } catch {
-        // Ignora erro de init WebGL em ambientes sem suporte
-      }
-    }, 900);
     let permStatus: PermissionStatus | null = null;
     const handlePermChange = () => {
       if (permStatus?.state === 'granted' && !streamRef.current) {
@@ -308,7 +320,6 @@ export default function App() {
         });
     }
     return () => {
-      window.clearTimeout(preloadTimer);
       if (permStatus) {
         permStatus.removeEventListener?.('change', handlePermChange);
       }
@@ -325,6 +336,21 @@ export default function App() {
       }
     };
   }, []);
+
+  // Carrega os modelos 3D somente depois que o usuário abre a batalha (deixa a abertura instantânea!)
+  useEffect(() => {
+    if (showStartModal) return;
+    const preloadTimer = window.setTimeout(() => {
+      try {
+        preloadAllBuiltinHero3D();
+      } catch {
+        // Ignora erro de init WebGL em ambientes sem suporte
+      }
+    }, 350);
+    return () => {
+      window.clearTimeout(preloadTimer);
+    };
+  }, [showStartModal]);
 
   // Salva automaticamente o HP exato da batalha ao sair/minimizar a aba ou fechar o app
   useEffect(() => {
@@ -454,8 +480,41 @@ export default function App() {
     });
   }, []);
 
-  // Loop leve 60 FPS (apenas câmera + linha de base + chefão 2D + campeão ativo)
+  // Provocação automática quando o chat fica quieto por ~28s (sem microfone, zero risco de eco!)
   useEffect(() => {
+    if (showStartModal) return;
+    const IDLE_PROMPTS = [
+      'A galera da live ficou quieta! Desafie alguém a escrever no chat agora.',
+      'Ninguém comenta? Provoque o chat para mandar likes e entrar na luta!',
+      'Diga que estão com medo de você e chame o chat para o ataque!',
+      'Pergunte cadê os bravos da live para derrubar você com presentes!',
+      'Zoe o silêncio da live e desafie o primeiro corajoso a comentar!',
+    ];
+    const timer = window.setInterval(() => {
+      if (!bossVoiceEnabledRef.current) return;
+      const b = engineRef.current.boss;
+      if (b.hp <= 0) return;
+      if (bossVoice.getSnapshot().busy) return;
+      const now = Date.now();
+      if (now - bossVoice.getLastActivityAt() < 28000) return;
+      if (now - lastChatActivityAtRef.current < 28000) return;
+      const prompt = IDLE_PROMPTS[idleTauntIndexRef.current % IDLE_PROMPTS.length];
+      idleTauntIndexRef.current += 1;
+      const preset = getBossPreset(b.id);
+      bossVoice.enqueue('Live', prompt, {
+        context: `Chefão ${b.name} está com ${Math.round(b.hp)} de ${Math.round(b.maxHp)} de vida.`,
+        bossName: b.name,
+        bossPersona: preset.persona,
+        priority: 'idle',
+        source: 'idle',
+      });
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [showStartModal]);
+
+  // Loop leve 60 FPS (só roda ativamente quando a batalha está aberta para abrir o preview na hora!)
+  useEffect(() => {
+    if (showStartModal) return;
     const syncSize = () => {
       const wrap = containerRef.current;
       const canvas = canvasRef.current;
@@ -495,6 +554,22 @@ export default function App() {
         uiAcc += dt;
         if (uiAcc >= 0.6) {
           uiAcc = 0;
+          const evs = engineRef.current.pendingBossVoiceEvents;
+          if (evs && evs.length > 0) {
+            const ev = evs.shift();
+            if (ev && bossVoiceEnabledRef.current && Date.now() - lastEventVoiceAtRef.current >= 8000) {
+              const b = engineRef.current.boss;
+              const preset = getBossPreset(b.id);
+              lastEventVoiceAtRef.current = Date.now();
+              bossVoice.enqueue(ev.username, ev.message, {
+                context: `Chefão ${b.name} está com ${Math.round(b.hp)} de ${Math.round(b.maxHp)} de vida.`,
+                bossName: b.name,
+                bossPersona: preset.persona,
+                priority: 'event',
+                source: 'event',
+              });
+            }
+          }
           forceRender();
         }
       } catch {
@@ -509,7 +584,7 @@ export default function App() {
       window.removeEventListener('resize', syncSize);
       window.removeEventListener('orientationchange', syncSize);
     };
-  }, []);
+  }, [showStartModal]);
 
   const handleConnectLive = async (rawUser: string) => {
     const cleaned = rawUser.trim().replace(/^@+/, '');
@@ -546,14 +621,20 @@ export default function App() {
   // Ponte TikTok Live (WebSocket + fallback HTTP silencioso) e window.B36Live
   useEffect(() => {
     const sendChatToBoss = (username: string, text: string, force = false) => {
+      const cleanUser = (username || 'Espectador').replace(/^@+/, '').trim() || 'Espectador';
+      const cleanText = (text || '').trim();
+      if (!cleanText) return;
+      lastChatActivityAtRef.current = Date.now();
+      setLastChatText(`@${cleanUser}: ${cleanText}`);
       if (!force && !bossVoiceEnabledRef.current) return;
       const b = engineRef.current.boss;
       const preset = getBossPreset(b.id);
-      bossVoice.enqueue(username, text, {
+      bossVoice.enqueue(cleanUser, cleanText, {
         context: `Chefão ${b.name} está com ${Math.round(b.hp)} de ${Math.round(b.maxHp)} de vida.`,
         bossName: b.name,
         bossPersona: preset.persona,
         force,
+        priority: force ? 'manual' : 'chat',
       });
     };
 
@@ -571,11 +652,29 @@ export default function App() {
       },
       sendGift: (username: string, coins: number, giftName = 'Presente') => {
         SoundEngine.unlock();
-        enqueueGiftRaid(engineRef.current, username, Math.max(1, Math.round(coins || 1)), giftName);
+        const safeCoins = Math.max(1, Math.round(coins || 1));
+        enqueueGiftRaid(engineRef.current, username, safeCoins, giftName);
+        if (
+          bossVoiceEnabledRef.current &&
+          safeCoins >= 20 &&
+          Date.now() - lastEventVoiceAtRef.current >= 18000
+        ) {
+          const b = engineRef.current.boss;
+          const preset = getBossPreset(b.id);
+          lastEventVoiceAtRef.current = Date.now();
+          bossVoice.enqueue(username, `Mandou ${giftName} (${safeCoins} moedas) para te atacar!`, {
+            context: `Chefão ${b.name} está com ${Math.round(b.hp)} de ${Math.round(b.maxHp)} de vida.`,
+            bossName: b.name,
+            bossPersona: preset.persona,
+            priority: 'event',
+            source: 'event',
+          });
+        }
         forceRender();
       },
       sendChat: (username: string, text: string) => {
         SoundEngine.unlock();
+        bossVoice.unlock();
         sendChatToBoss(username, text, false);
       },
       setBossHp: (hp: number) => {
@@ -727,7 +826,8 @@ export default function App() {
   }, []);
 
   const engine = engineRef.current;
-  const top3 = getTopDamagers(engine, 3);
+  const topCoins = getTopCoins(engine, 3);
+  const topLikes = getTopLikes(engine, 3);
 
   return (
     <div
@@ -835,22 +935,53 @@ export default function App() {
         </div>
       )}
 
-      {/* Top 3 Dano minimalista (sem poluir a live, opcional no painel) */}
-      {engine.showTop3 && top3.length > 0 && (
-        <div className="pointer-events-none absolute left-3 top-3 z-10 space-y-0.5 text-left drop-shadow-[0_2px_6px_rgba(0,0,0,0.95)]">
-          {top3.map((entry, idx) => (
-            <div
-              key={entry.displayName}
-              className="flex items-baseline gap-2 text-xs font-extrabold text-white"
-            >
-              <span className={idx === 0 ? 'text-amber-300' : 'text-slate-200'}>
-                {idx + 1}. {entry.displayName}
-              </span>
-              <span className="font-mono tabular-nums text-[11px] text-amber-200">
-                {entry.totalDamage.toLocaleString('pt-BR')}
-              </span>
-            </div>
-          ))}
+      {/* Top Moedas — canto superior esquerdo com moldura discreta */}
+      {engine.showTop3 && topCoins.length > 0 && (
+        <div className="pointer-events-none absolute left-3 top-3 z-10 w-[148px] rounded-xl border border-amber-400/50 bg-slate-950/60 px-2.5 py-1.5 text-left shadow-[0_6px_18px_rgba(0,0,0,0.5)] backdrop-blur-sm">
+          <div className="mb-1 flex items-center gap-1 border-b border-amber-300/25 pb-0.5 text-[10px] font-black uppercase tracking-wider text-amber-300">
+            <Coins className="h-3 w-3 shrink-0" />
+            <span>Top Moedas</span>
+          </div>
+          <div className="space-y-0.5">
+            {topCoins.map((entry, idx) => (
+              <div
+                key={entry.displayName}
+                className="flex items-center justify-between gap-1.5 text-[11.5px] font-extrabold leading-tight text-white"
+              >
+                <span className={`truncate ${idx === 0 ? 'text-amber-300' : 'text-slate-100'}`}>
+                  {idx + 1}. {entry.displayName}
+                </span>
+                <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-amber-200">
+                  {entry.total.toLocaleString('pt-BR')}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Top Likes — canto superior direito (logo abaixo dos ícones discretos) */}
+      {engine.showTop3 && topLikes.length > 0 && (
+        <div className="pointer-events-none absolute right-3 top-14 z-10 w-[148px] rounded-xl border border-rose-400/50 bg-slate-950/60 px-2.5 py-1.5 text-left shadow-[0_6px_18px_rgba(0,0,0,0.5)] backdrop-blur-sm">
+          <div className="mb-1 flex items-center gap-1 border-b border-rose-300/25 pb-0.5 text-[10px] font-black uppercase tracking-wider text-rose-300">
+            <Heart className="h-3 w-3 shrink-0 fill-rose-400/80" />
+            <span>Top Likes</span>
+          </div>
+          <div className="space-y-0.5">
+            {topLikes.map((entry, idx) => (
+              <div
+                key={entry.displayName}
+                className="flex items-center justify-between gap-1.5 text-[11.5px] font-extrabold leading-tight text-white"
+              >
+                <span className={`truncate ${idx === 0 ? 'text-rose-300' : 'text-slate-100'}`}>
+                  {idx + 1}. {entry.displayName}
+                </span>
+                <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-rose-200">
+                  {entry.total.toLocaleString('pt-BR')}
+                </span>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -987,7 +1118,8 @@ export default function App() {
         likeDamagePendingHeal={engine.boss.likeDamagePendingHeal}
         isFullscreen={isFullscreen}
         autoSimRunning={autoSimRunning}
-        topDamagers={top3}
+        topCoins={topCoins}
+        topLikes={topLikes}
         onSelectBoss={(bossId) => {
           selectBoss(engine, bossId);
           forceRender();
@@ -1030,8 +1162,8 @@ export default function App() {
           setAutoSimRunning((v) => !v);
           setDrawerOpen(false);
         }}
-        onResetDamageBoard={() => {
-          resetDamageBoard(engine);
+        onResetRankings={() => {
+          resetRankings(engine);
           forceRender();
         }}
         cameraBgOn={cameraBgOn}
@@ -1051,7 +1183,10 @@ export default function App() {
         bossVoiceBusy={bossVoiceBusy}
         bossVoiceVolume={bossVoiceVolume}
         bossVoiceLastReply={bossVoiceLastReply}
+        bossVoiceLastChat={lastChatText}
         bossVoiceError={bossVoiceError}
+        bossVoiceAudioBlocked={bossVoiceAudioBlocked}
+        onUnlockBossVoice={unlockAudio}
         onToggleBossVoice={() => {
           unlockAudio();
           setBossVoiceEnabled((prev) => {
@@ -1088,12 +1223,15 @@ export default function App() {
         }}
         onSimulateChat={(username, message) => {
           unlockAudio();
+          const cleanUser = (username || 'Espectador').replace(/^@+/, '').trim() || 'Espectador';
+          setLastChatText(`@${cleanUser}: ${message}`);
           const preset = getBossPreset(engine.boss.id);
-          bossVoice.enqueue(username, message, {
+          bossVoice.enqueue(cleanUser, message, {
             context: `Chefão ${engine.boss.name} está com ${Math.round(engine.boss.hp)} de ${Math.round(engine.boss.maxHp)} de vida.`,
             bossName: engine.boss.name,
             bossPersona: preset.persona,
             force: true,
+            priority: 'manual',
           });
           setDrawerOpen(false);
           forceRender();

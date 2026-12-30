@@ -2,7 +2,7 @@ import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
 
-if (import.meta.env.DEV && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
   navigator.serviceWorker
     .getRegistrations()
     .then((regs) => {
@@ -11,6 +11,16 @@ if (import.meta.env.DEV && typeof navigator !== 'undefined' && 'serviceWorker' i
       }
     })
     .catch(() => {});
+  if (typeof caches !== 'undefined') {
+    caches
+      .keys()
+      .then((keys) => {
+        for (const k of keys) {
+          void caches.delete(k);
+        }
+      })
+      .catch(() => {});
+  }
 }
 
 createRoot(document.getElementById('root')!).render(<App />);
